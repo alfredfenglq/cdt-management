@@ -336,25 +336,28 @@ export default function GroupDialog({
     else setStartDay(index, Number(text))
   }
 
-  /** 改起止时刻 → 实时回填该行工时 */
+  /** 改起止时刻 → 起止都填好时实时回填该行工时（半填或清空回退小时轮换时不把原工时抹成 0） */
   function updateTime(index: number, patch: { start_time?: string; end_time?: string }) {
     setRows((current) =>
       current.map((row, i) => {
         if (i !== index) return row
         const next = { ...row, ...patch }
-        next.hours = slotDuration(next.start_time, next.end_time)
+        if (next.start_time && next.end_time) {
+          next.hours = slotDuration(next.start_time, next.end_time)
+        }
         return next
       }),
     )
   }
 
-  /** 改工时 → 自动填该行起止时刻：起始 = 前一位的结束（首位保留自身起始或 00:00），结束 = 起始 + 工时 */
+  /** 改工时 → 自动填该行起止时刻：起始 = 前一位启用成员的结束（首位保留自身起始或 00:00），结束 = 起始 + 工时 */
   function updateHours(index: number, hours: number) {
     setRows((current) => {
-      const start =
-        index === 0
-          ? current[0]?.start_time || '00:00'
-          : current[index - 1]?.end_time || current[index]?.start_time || '00:00'
+      const prevEnabled = current
+        .slice(0, index)
+        .reverse()
+        .find((r) => r.enabled && r.end_time)
+      const start = prevEnabled?.end_time || current[index]?.start_time || '00:00'
       return current.map((row, i) => {
         if (i !== index) return row
         // 按班次时长轮换（整组时刻都空）时只改 hours。一改就把时刻写进这一行，
@@ -394,6 +397,11 @@ export default function GroupDialog({
       setError('至少需要两台实例')
       return
     }
+    const ids = rows.map((row) => row.server_id)
+    if (new Set(ids).size !== ids.length) {
+      setError('同一台实例不能重复添加')
+      return
+    }
     if (cycle === 'month') {
       // 一月一轮按日期排：每行都得落到具体日子，界面显示的是几号到几号
       // （只看启用的行：停用的成员本来就不参与排班）
@@ -407,38 +415,31 @@ export default function GroupDialog({
         return
       }
     } else {
+      // 起止时刻要么全空（走老 hours 累加），要么成对填写
       for (const row of rows) {
-        if (row.enabled && row.start_time && row.end_time && row.start_time === row.end_time) {
+        const hasStart = Boolean(row.start_time)
+        const hasEnd = Boolean(row.end_time)
+        if (hasStart !== hasEnd) {
+          setError('班次起止时刻要成对填写，或都留空')
+          return
+        }
+        if (row.enabled && hasStart && hasEnd && row.start_time === row.end_time) {
           setError('班次起止时刻不能相同')
           return
         }
+      }
+      // 只有部分成员填了时刻会被引擎当成「没填」整组退回按小时轮换，
+      // 界面上却还显示着时刻表 —— 直接拦住，别让它静默降级
+      const enabledRows = rows.filter((row) => row.enabled)
+      const timedRows = enabledRows.filter((row) => row.start_time && row.end_time)
+      if (timedRows.length > 0 && timedRows.length !== enabledRows.length) {
+        setError('要么每台都填起止时刻（按时刻表轮换），要么全部留空（按班次时长轮换）')
+        return
       }
       if (total <= 0) {
         setError('总时长必须大于 0')
         return
       }
-    }
-    const ids = rows.map((row) => row.server_id)
-    if (new Set(ids).size !== ids.length) {
-      setError('同一台实例不能重复添加')
-      return
-    }
-    // 起止时刻要么全空（走老 hours 累加），要么成对填写；月模式根本不看时刻
-    for (const row of cycle === 'month' ? [] : rows) {
-      const hasStart = Boolean(row.start_time)
-      const hasEnd = Boolean(row.end_time)
-      if (hasStart !== hasEnd) {
-        setError('班次起止时刻要成对填写，或都留空')
-        return
-      }
-    }
-    // 只有部分成员填了时刻会被引擎当成「没填」整组退回按小时轮换，
-    // 界面上却还显示着时刻表 —— 直接拦住，别让它静默降级
-    const enabledRows = cycle === 'month' ? [] : rows.filter((row) => row.enabled)
-    const timedRows = enabledRows.filter((row) => row.start_time && row.end_time)
-    if (timedRows.length > 0 && timedRows.length !== enabledRows.length) {
-      setError('要么每台都填起止时刻（按时刻表轮换），要么全部留空（按班次时长轮换）')
-      return
     }
     setBusy(true)
     try {
