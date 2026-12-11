@@ -131,6 +131,16 @@ class ShiftDone(unittest.TestCase):
             "凌晨班（00:00–06:00）",
         )
 
+    def test_period_cross_day_shows_next_day(self):
+        self.assertEqual(
+            messages.shift_period("夜班", "21:00", "09:00"),
+            "夜班（21:00–次日 09:00）",
+        )
+        self.assertEqual(
+            messages.shift_period("", "21:00", "09:00"),
+            "21:00–次日 09:00",
+        )
+
     def test_stopped_block_uses_real_mode(self):
         # 普通停机照常收规格费，不能跟着脚本写死 StopCharging
         keep = {**B, "stopped_mode": "KeepCharging"}

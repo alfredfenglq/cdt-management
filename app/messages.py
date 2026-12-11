@@ -996,6 +996,23 @@ def daily_report(servers: list[dict[str, Any]], timestamp: str) -> notify.Messag
     )
 
 
+def _hhmm_minutes(value: str) -> int:
+    """'HH:MM' 转成距 0 点分钟数；'24:00' 算 1440；非法输入返回 -1。"""
+    text = str(value or "").strip()
+    if text == "24:00":
+        return 1440
+    parts = text.split(":")
+    if len(parts) != 2:
+        return -1
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return -1
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return -1
+    return hour * 60 + minute
+
+
 def shift_period(
     slot_name: str,
     start: str,
@@ -1004,8 +1021,8 @@ def shift_period(
     """当前班次：班次名称（起–止）。
 
     起止是 HH:MM 字符串（时刻表模式直接从成员字段拿）；没有名称时退回只写时间段。
-    结束 00:00 显示成 24:00（当天到午夜），不写「次日」—— 排班就是在一天
-    0–24 点之内切分，真正的跨天班次保存时会被拒绝。
+    支持跨天时段：结束 00:00（且起始非 00:00）显示成 24:00（到午夜），其余结束早于
+    开始的情况显示成「次日 HH:MM」（如 21:00–次日 09:00）。
     """
     slot_name = (slot_name or "").strip()
     start = (start or "").strip()
@@ -1014,9 +1031,12 @@ def shift_period(
         return slot_name or "—"
     if not end:
         return f"{slot_name}（{start}）" if slot_name else start
-    # 结束 00:00 就是「当天到午夜」，写成 24:00 才不会读成第二天凌晨。
-    # 时刻表按一天 0–24 点切分，真正的跨天班次在保存时已被拒绝。
-    if end == "00:00" and start != "00:00":
-        end = "24:00"
-    span = f"{start}–{end}"
+    s_min = _hhmm_minutes(start)
+    e_min = _hhmm_minutes(end)
+    if s_min >= 0 and e_min >= 0 and e_min < s_min:
+        # 结束 00:00 是「当天到午夜」，写成 24:00；其余结束早于开始跨到次日。
+        end_label = "24:00" if e_min == 0 else f"次日 {end}"
+    else:
+        end_label = end
+    span = f"{start}–{end_label}"
     return f"{slot_name}（{span}）" if slot_name else span

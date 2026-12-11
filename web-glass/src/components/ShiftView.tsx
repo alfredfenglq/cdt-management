@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
+import { minutesOf } from '../keepalive'
 import type { ShiftGroup } from '../types'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, groupStatePulse, groupStateTone, statusLabel, statusTone } from './ui'
@@ -25,14 +26,20 @@ function countdown(target: number, now: number): string {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-// 班次时间段：白班（00:00–12:00）；结束 00:00 按「当天到午夜」显示成 24:00；没填时刻就返回空串
+// 班次时间段：白班（00:00–12:00）；结束 00:00 按「当天到午夜」显示成 24:00；跨天显示「次日 HH:MM」；没填时刻就返回空串
 function slotPeriod(name: string, start: string, end: string): string {
   const s = (start || '').trim()
   const e = (end || '').trim()
   if (!s && !e) return ''
-  // 时刻表按一天 0–24 点切分，0 点结束只能是午夜（12:00–00:00 读着像第二天凌晨）
-  const tail = e === '00:00' && s !== '00:00' ? '24:00' : e
-  const span = e ? `${s}–${tail}` : s
+  let tail = e
+  if (e) {
+    const sm = minutesOf(s)
+    const em = minutesOf(e)
+    if (sm >= 0 && em >= 0 && em < sm) {
+      tail = em === 0 ? '24:00' : `次日 ${e}`
+    }
+  }
+  const span = tail ? `${s}–${tail}` : s
   return name.trim() ? `${name.trim()}（${span}）` : span
 }
 

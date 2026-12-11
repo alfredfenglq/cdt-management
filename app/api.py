@@ -465,7 +465,10 @@ def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
 
     labels = _member_labels(members)
     texts = [
-        (labels.get(int(m.get("server_id") or 0), ""), str(m.get("start_time") or ""), str(m.get("end_time") or ""))
+        (
+            labels.get(int(m.get("server_id") or 0), ""),
+            messages.shift_period("", str(m.get("start_time") or ""), str(m.get("end_time") or "")),
+        )
         for m in members
     ]
 
@@ -473,22 +476,16 @@ def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
     for index, (start, end) in enumerate(spans):
         if start == end:
             raise ValueError(f"「{texts[index][0]}」的起止时刻不能相同")
-        # 排班表就是一天 0–24 点之内切分，不支持跨天：结束 00:00 是「到午夜」，
-        # 其余「结束早于开始」的写法（18:00–06:00）一律拒绝，免得同一份配置
-        # 在面板、通知、引擎三处含义不一致。
-        if end < start and end != 0:
-            raise ValueError(
-                f"「{texts[index][0]}」{texts[index][1]}–{texts[index][2]} 的结束时刻早于"
-                "开始时刻；排班按一天 0–24 点分，到午夜请把结束填成 24:00"
-            )
+        # 结束早于开始视为跨天到次日（例如 21:00–09:00 覆盖 21:00–24:00 与次日 00:00–09:00；
+        # end == 00:00 表示到午夜 24:00），只要全组无重叠且合计刚好覆盖 24 小时（1440 分钟）即可。
         ranges = [(start, 1440), (0, end)] if end < start else [(start, end)]
         for lo, hi in ranges:
             for minute in range(lo, hi):
                 if owner[minute] >= 0:
                     other = owner[minute]
                     raise ValueError(
-                        f"「{texts[index][0]}」{texts[index][1]}–{texts[index][2]} 与"
-                        f"「{texts[other][0]}」{texts[other][1]}–{texts[other][2]}"
+                        f"「{texts[index][0]}」{texts[index][1]} 与"
+                        f"「{texts[other][0]}」{texts[other][1]}"
                         f" 在 {_fmt_minute(minute)} 重叠，同一时刻只能有一台当班"
                     )
                 owner[minute] = index
@@ -508,8 +505,9 @@ def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
 
 
 def _validate_group_timetable(payload: dict[str, Any]) -> None:
-    """时刻表只有「全组都填」和「全组都不填」两种合法状态，填了就必须能盖满一天。
+    """时刻表只有「全组都填」和「全组都不填」两种合法状态，填了就必须无重叠且盖满 24 小时。
 
+    支持跨天时段（如 09:00–21:00 与 21:00–09:00）；end_time 为 24:00 时归一化为 00:00。
     只填一部分时引擎的 _is_timetable_group 会判定「没用时刻表」，静默退回
     按小时轮换，界面上却还显示着时刻 —— 宁可拒绝保存，也不让它悄悄降级。
     """

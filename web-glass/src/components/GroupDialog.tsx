@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowDown, ArrowUp, Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
+import { minutesOf } from '../keepalive'
 import type { Server, ShiftGroup } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 import ServerPicker from './ServerPicker'
@@ -92,15 +93,14 @@ function endFromStart(start: string, hours: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
 
-/** 由起止时刻算时长（小时）；end 为 00:00 表示到午夜，按 +24 小时算 */
+/** 由起止时刻算时长（小时）；end <= start（含 00:00 到午夜）视为跨天到次日；起止相同返回 0 */
 function slotDuration(start: string, end: string): number {
-  if (!start || !end) return 0
-  const [sh, sm] = start.split(':').map(Number)
-  const [eh, em] = end.split(':').map(Number)
-  if ([sh, sm, eh, em].some(Number.isNaN)) return 0
-  let minutes = eh * 60 + em - (sh * 60 + sm)
-  if (minutes <= 0) minutes += 24 * 60
-  return Math.round((minutes / 60) * 2) / 2
+  const sm = minutesOf(start)
+  const em = minutesOf(end)
+  if (sm < 0 || em < 0) return 0
+  if (sm === em) return 0
+  const minutes = em > sm ? em - sm : em + 24 * 60 - sm
+  return Math.max(0.01, Math.round((minutes / 60) * 100) / 100)
 }
 
 /** 把「距 0 点的分钟数」转成 HH:MM，1440 归零 */
@@ -160,9 +160,12 @@ export default function GroupDialog({
     null,
   )
 
-  const total = rows
-    .filter((row) => row.enabled && row.server_id)
-    .reduce((sum, row) => sum + (row.hours || 0), 0)
+  const total =
+    Math.round(
+      rows
+        .filter((row) => row.enabled && row.server_id)
+        .reduce((sum, row) => sum + (row.hours || 0), 0) * 100,
+    ) / 100
 
   // 月模式每行的实际日期段：最后一位排到月末，前面按天数顺延（停用行不占日子）
   const spans = monthSpans(rows, monthDays)
@@ -222,24 +225,35 @@ export default function GroupDialog({
     setError('')
   }
 
-  /** 平摊工时：24 小时按成员数均分，组员 1 从 0 点起步，依次首尾相接 */
+  /** 平摊工时：24 小时按启用成员数均分，从首位起始时刻起步（未填则从 00:00 起步），依次首尾相接 */
   function splitEvenly() {
     if (rows.length === 0) return
     if (rows.some((row) => !row.server_id)) {
       setError('先把每行的实例选上，再平摊工时')
       return
     }
-    const count = rows.length
+    const live = rows.filter((row) => row.enabled)
+    const count = live.length
+    if (count === 0) {
+      setError('至少需要一台启用的成员')
+      return
+    }
+    const firstStart = minutesOf(live[0]?.start_time ?? '')
+    const origin = firstStart >= 0 ? firstStart : 0
     // 用分钟做整数均分，除不尽的余数补给最后一位，保证总和正好 24 小时
     const base = Math.floor((24 * 60) / count)
     const remainder = 24 * 60 - base * count
-    let cursor = 0
+    let offset = 0
+    let liveIndex = 0
     setRows((current) =>
-      current.map((row, index) => {
-        const start = minuteToHHMM(cursor)
-        const thisMinutes = index === count - 1 ? 24 * 60 - cursor : base + (index < remainder ? 1 : 0)
-        cursor += thisMinutes
-        const end = minuteToHHMM(cursor)
+      current.map((row) => {
+        if (!row.enabled) return { ...row, start_time: '', end_time: '' }
+        const start = minuteToHHMM(origin + offset)
+        const thisMinutes =
+          liveIndex === count - 1 ? 24 * 60 - offset : base + (liveIndex < remainder ? 1 : 0)
+        offset += thisMinutes
+        liveIndex += 1
+        const end = minuteToHHMM(origin + offset)
         return { ...row, start_time: start, end_time: end, hours: slotDuration(start, end) }
       }),
     )
@@ -334,10 +348,13 @@ export default function GroupDialog({
     )
   }
 
-  /** 改工时 → 自动填该行起止时刻：起始 = 前一位的结束（首位从 00:00），结束 = 起始 + 工时 */
+  /** 改工时 → 自动填该行起止时刻：起始 = 前一位的结束（首位保留自身起始或 00:00），结束 = 起始 + 工时 */
   function updateHours(index: number, hours: number) {
     setRows((current) => {
-      const start = index === 0 ? '00:00' : current[index - 1]?.end_time || '00:00'
+      const start =
+        index === 0
+          ? current[0]?.start_time || '00:00'
+          : current[index - 1]?.end_time || current[index]?.start_time || '00:00'
       return current.map((row, i) => {
         if (i !== index) return row
         // 按班次时长轮换（整组时刻都空）时只改 hours。一改就把时刻写进这一行，
@@ -389,9 +406,17 @@ export default function GroupDialog({
         )
         return
       }
-    } else if (total <= 0) {
-      setError('总时长必须大于 0')
-      return
+    } else {
+      for (const row of rows) {
+        if (row.enabled && row.start_time && row.end_time && row.start_time === row.end_time) {
+          setError('班次起止时刻不能相同')
+          return
+        }
+      }
+      if (total <= 0) {
+        setError('总时长必须大于 0')
+        return
+      }
     }
     const ids = rows.map((row) => row.server_id)
     if (new Set(ids).size !== ids.length) {
@@ -558,7 +583,7 @@ export default function GroupDialog({
                       type="time"
                       value={row.end_time}
                       onChange={(event) => updateTime(index, { end_time: event.target.value })}
-                      title="结束时刻（到午夜选 00:00）"
+                      title="结束时刻（早于起始时刻表示跨天到次日，到午夜选 00:00）"
                     />
                   </div>
                   <div className="member-hours">
@@ -655,7 +680,7 @@ export default function GroupDialog({
           ) : (
             <button
               className="btn sm"
-              title="24 小时按成员数均分，组员 1 从 0 点起步"
+              title="24 小时按成员数均分，从首位起始时刻起步（未填则从 00:00 起步）"
               onClick={splitEvenly}
             >
               <Divide size={13} /> 平摊工时
@@ -665,7 +690,7 @@ export default function GroupDialog({
         <div className="hint">
           {cycle === 'month'
             ? '从 1 号 0 点起按日期依次轮换，不看小时边界；最后一位自动排到月末，2 月只有 28/29 天时会自己缩短。交班时先给下一位开机，确认运行后才把上一位节省停机。'
-            : '填写「班次名称 + 起止时刻」后按固定时刻表每天自动换班；留空则按「小时数」顺序轮换。交接同样先开下一位、确认运行后才停上一位。'}
+            : '填写起止时刻后按固定时刻表每天自动换班（支持跨天，如 09:00–21:00 与 21:00–09:00，无重叠且合计满 24 小时即可）；留空则按「小时数」顺序轮换。交接同样先开下一位、确认运行后才停上一位。'}
         </div>
       </div>
 

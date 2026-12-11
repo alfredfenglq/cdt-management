@@ -208,10 +208,9 @@ def _is_timetable_group(group: dict[str, Any]) -> bool:
 def _duty_at_timetable(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int]:
     """固定时刻表模式：按每天真实时钟判定当班。
 
-    每个成员占据一天内的 [start, end) 分钟区间，全组刚好把 0–24 点分完；
-    end == 0（保存时的 00:00 / 面板上的 24:00）表示这一段到午夜为止。
-    真正的跨天配置已在保存时拒绝，这里保留 [start, 1440) ∪ [0, end) 的写法
-    只为兼容历史数据。
+    每个成员占据循环 24 小时内的 [start, end) 分钟区间（支持跨天，即 end < start 时
+    覆盖 [start, 1440) ∪ [0, end)；end == 00:00 表示到午夜 24:00），全组刚好把
+    24 小时（1440 分钟）分完。
 
     返回 (当班成员, 该班次开始时间戳)。开始时间戳用于 slot_key 去重与通知时间段显示。
     """
@@ -241,10 +240,11 @@ def _duty_at_timetable(group: dict[str, Any], now_ts: float) -> tuple[dict[str, 
 
 
 def _shift_start_ts(now: dt.datetime, start_minutes: int) -> int:
-    """今天 start_minutes 时刻的时间戳。
+    """本班次开始的真实时间戳。
 
-    班次都在一天 0–24 点内分完（结束 00:00 表示到午夜），命中的一定是今天开的班，
-    不需要回退；只有历史遗留的跨天配置（18:00–06:00）才走下面这层兜底。
+    当天开始的班次（例如 09:00–21:00 在 10:00 命中）直接落到今天 start_minutes；
+    跨天班次在午夜之后命中时（例如 21:00–09:00 在次日 03:00 命中），今天还没到
+    start_minutes，回退一天得到昨天开班的真实时间戳，保证跨零点不换 slot_key。
     """
     start_minutes = max(0, start_minutes)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -572,7 +572,8 @@ def _next_switch_timetable(group: dict[str, Any], now_ts: float) -> float:
             if minute_of_day >= start or minute_of_day < end:
                 today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 candidate = today_start + dt.timedelta(minutes=end)
-                # 跨天班次结束在今天（比如现在 20:00 属于 18:00–06:00，结束在明天 06:00）
+                # 跨天班次：上半夜（例如 22:00 属于 21:00–09:00）结束在明天 09:00；
+                # 下半夜（例如 03:00 属于 21:00–09:00）结束在今天 09:00。
                 if candidate <= now:
                     candidate += dt.timedelta(days=1)
                 return int(candidate.timestamp())
@@ -3417,7 +3418,7 @@ def member_span_label(group: dict[str, Any], member: dict[str, Any], now_ts: flo
     start = str(member.get("start_time") or "")
     end = str(member.get("end_time") or "")
     if start and end:
-        # 复用通知那套写法：结束 00:00 显示成 24:00，不写「次日」
+        # 复用通知那套写法：结束 00:00 显示成 24:00，跨天写「次日 HH:MM」
         return messages.shift_period("", start, end)
     return ""
 

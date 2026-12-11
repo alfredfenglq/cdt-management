@@ -741,6 +741,48 @@ class Timezone(unittest.TestCase):
         self.assertIsNotNone(picked)
         self.assertEqual(int(picked[0]["server_id"]), a, "UTC 10:00 属于 06:00–18:00 的班")
 
+    def test_cross_day_timetable_slot_and_switch(self):
+        """跨天时刻表（09:00–21:00 / 21:00–09:00）跨过午夜 00:00 不换 slot、不误切。"""
+        import datetime as dt
+
+        a = _make_server("跨天A", "i-cross-aaa")
+        b = _make_server("跨天B", "i-cross-bbb")
+        group_id = repo.upsert_group(
+            {
+                "name": "跨天组",
+                "enabled": True,
+                "members": [
+                    {"server_id": a, "hours": 12, "start_time": "09:00", "end_time": "21:00"},
+                    {"server_id": b, "hours": 12, "start_time": "21:00", "end_time": "09:00"},
+                ],
+            }
+        )
+        repo.set_settings({"timezone": "Asia/Shanghai"})
+        shift._TZ_CACHE.update({"at": 0.0, "name": ""})
+        group = repo.get_group(group_id) or {}
+        tz = shift._timezone("Asia/Shanghai")
+
+        def ts(day: int, hour: int, minute: int = 0) -> int:
+            return int(dt.datetime(2026, 10, day, hour, minute, 0, tzinfo=tz).timestamp())
+
+        # Day 1 10:00 -> A，shift_start = Day 1 09:00，下次切换 = Day 1 21:00
+        picked = shift.duty_at(group, ts(27, 10, 0))
+        self.assertEqual((int(picked[0]["server_id"]), picked[1]), (a, ts(27, 9, 0)))
+        self.assertEqual(int(shift.next_switch_at(group, ts(27, 10, 0))), ts(27, 21, 0))
+
+        # Day 1 22:00 / 23:59 与 Day 2 00:00 / 08:59 -> 同一班次 B，shift_start 始终是 Day 1 21:00
+        for d, h, m in ((27, 22, 0), (27, 23, 59), (28, 0, 0), (28, 8, 59)):
+            picked = shift.duty_at(group, ts(d, h, m))
+            self.assertEqual((int(picked[0]["server_id"]), picked[1]), (b, ts(27, 21, 0)))
+            self.assertEqual(int(shift.next_switch_at(group, ts(d, h, m))), ts(28, 9, 0))
+
+        # Day 2 09:00 -> A，shift_start = Day 2 09:00
+        picked = shift.duty_at(group, ts(28, 9, 0))
+        self.assertEqual((int(picked[0]["server_id"]), picked[1]), (a, ts(28, 9, 0)))
+
+        self.assertEqual(shift.member_span_label(group, group["members"][0], ts(27, 10, 0)), "09:00–21:00")
+        self.assertEqual(shift.member_span_label(group, group["members"][1], ts(27, 10, 0)), "21:00–次日 09:00")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

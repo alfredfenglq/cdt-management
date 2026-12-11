@@ -265,21 +265,43 @@ class TimetableCoverage(_Base):
         self.assertIn("重叠", str(ctx.exception))
 
     def test_gap_rejected(self):
-        # 只用一天内的写法：跨天（20:00–04:00）现在会被「结束早于开始」先拒掉
+        # 24 小时有空档时拒绝保存
         payload = self._payload((self.a, "08:00", "12:00"), (self.b, "14:00", "20:00"))
         with self.assertRaises(ValueError) as ctx:
             api._validate_group_timetable(payload)  # noqa: SLF001
         self.assertIn("没有安排当班", str(ctx.exception))
         self.assertIn("00:00–08:00", str(ctx.exception))
-    
-    def test_cross_day_rejected(self):
-        # 排班按一天 0–24 点分：18:00–06:00 这种写法一律拒绝，
-        # 否则面板、通知、引擎三处对「结束 06:00」的理解会不一致
-        payload = self._payload((self.a, "18:00", "06:00"), (self.b, "06:00", "18:00"))
+
+    def test_cross_day_accepted(self):
+        # 只要无重叠且合计满 24 小时，支持跨天排班（如 09:00–21:00 与 21:00–09:00）
+        for slots in (
+            ((self.a, "09:00", "21:00"), (self.b, "21:00", "09:00")),
+            ((self.a, "18:00", "06:00"), (self.b, "06:00", "18:00")),
+            (
+                (self.a, "09:00", "17:00"),
+                (self.b, "17:00", "01:00"),
+                (self.c, "01:00", "09:00"),
+            ),
+        ):
+            db.execute("DELETE FROM shift_members")
+            db.execute("DELETE FROM shift_groups")
+            payload = self._payload(*slots)
+            api._validate_group_timetable(payload)  # noqa: SLF001
+            repo.upsert_group(payload)
+
+    def test_cross_day_overlap_rejected(self):
+        payload = self._payload((self.a, "09:00", "21:00"), (self.b, "20:00", "09:00"))
         with self.assertRaises(ValueError) as ctx:
             api._validate_group_timetable(payload)  # noqa: SLF001
-        self.assertIn("结束时刻早于开始时刻", str(ctx.exception))
-        self.assertIn("24:00", str(ctx.exception))
+        self.assertIn("重叠", str(ctx.exception))
+        self.assertIn("次日 09:00", str(ctx.exception))
+
+    def test_cross_day_gap_rejected(self):
+        payload = self._payload((self.a, "09:00", "21:00"), (self.b, "21:00", "08:00"))
+        with self.assertRaises(ValueError) as ctx:
+            api._validate_group_timetable(payload)  # noqa: SLF001
+        self.assertIn("没有安排当班", str(ctx.exception))
+        self.assertIn("08:00–09:00", str(ctx.exception))
 
     def test_exact_coverage_accepted(self):
         for slots in (
