@@ -2673,11 +2673,9 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--ink-soft);
   white-space: nowrap;
   /* 判定值改两位小数后行与行的位数会不一样（8.20 / 92.30 / 148.60）。
-     给数字一个等宽盒子并右对齐：小数点对齐、后面「/ 200 GB」也跟着对齐，
-     同时列宽按最长那个数（6 字符）定死，切换筛选条件时整列不会忽宽忽窄。 */
-  display: inline-block;
-  min-width: 6ch;
-  text-align: right;
+     不给固定宽度：定宽盒子会让短数字与后面的「/ 200 GB」之间空出一截；
+     左对齐 + 等宽数字，数字紧贴配额，起点也与表头「流量 / 配额」一致。 */
+  font-variant-numeric: tabular-nums;
 }
 
 .server-table-muted {
@@ -3165,11 +3163,17 @@ input[type='number']::-webkit-inner-spin-button {
 
 .group-countdown b {
   font-family: inherit;
-  font-size: 15px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 600;
   letter-spacing: 0;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
+}
+
+/* 「3 天 14 小时」是长格式：它比「03:14:22」宽得多，再放大加粗就抢过组名和状态胶囊，
+   跟着标签一个字号、正文字体，读起来才像同一句话 */
+.group-countdown.is-long b {
+  font-family: inherit;
 }
 
 /* 桌面只看标题行那份，元信息行那份是给手机准备的（≤700 反过来） */
@@ -4506,6 +4510,34 @@ body:has(.overlay) .main-area {
   margin-top: 2px;
 }
 
+/* 拖动排序手柄：整块都是热区（32px 高，和输入框齐平），按住左键/手指即可拖行。
+   touch-action:none 让手机上的拖动不被页面滚动抢走。 */
+.member-grip {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 32px;
+  cursor: grab;
+  touch-action: none;
+  color: var(--muted-soft);
+}
+
+.member-grip:active {
+  cursor: grabbing;
+}
+
+/* 拖动中：拿起来那行虚化，目标行描一圈强调色，松手再落位 */
+.member-row.is-dragging {
+  opacity: 0.5;
+  border-style: dashed;
+}
+
+.member-row.is-drop {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
 .member-row {
   display: flex;
   align-items: flex-end;
@@ -4553,8 +4585,12 @@ body:has(.overlay) .main-area {
   flex: 0 0 auto;
 }
 
+/* 原生 time 控件在 68px 里会把「小时」裁掉、只剩中间一截（显示成「:00」）。
+   96px + 收窄内边距才放得下「HH:MM」和时钟图标；排序改成拖动后行内少了两个
+   箭头按钮，这个宽度塞得进一行。 */
 .member-times .input {
-  width: 68px;
+  width: 96px;
+  padding: 0 6px;
 }
 
 .member-time-sep {
