@@ -1260,6 +1260,13 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--muted);
 }
 
+/* 换班组状态里的灰档（空档中 / 待排班 / 已停用）：中性状态不抢眼，但仍然是
+   一颗胶囊 —— 只铺一层极淡的墨色底 + 同色描边，不是一行散字 */
+.badge-shift.gray {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
 .badge.pulse .dot {
   animation: badge-pulse 1.6s var(--ease) infinite;
 }
@@ -2949,7 +2956,7 @@ input[type='number']::-webkit-inner-spin-button {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
-/* 距下次切换：挂在状态胶囊后面。秒数每秒跳一次，数字走等宽 + 表格数字，
+/* 距下次换班：挂在状态胶囊后面。秒数每秒跳一次，数字走等宽 + 表格数字，
    否则整行会跟着字宽来回抖。
 
    数字是这一行里唯一会动的、也是扫卡片时第一眼要找的东西，所以加重到正文色 + 700
@@ -3458,8 +3465,20 @@ input[type='number']::-webkit-inner-spin-button {
   flex: 1 1 0;
   min-width: 2px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  /* 成员段走主题绿（浅一档），当班段用同一族的实色 —— 时间轴整条读起来是
+     一条绿色的排班带，谁在班上一眼就看出来，不用靠深浅灰去猜 */
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
   transition: background var(--t-base) var(--ease);
+}
+
+/* 空档段：斜条纹。空档不是一种状态色，是「没有内容」，所以只用中性墨色透明度，
+   在浅底和深底上都读得出来，不跟绿/蓝主题抢色相。 */
+.timeline-seg.is-gap {
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--ink) 16%, transparent) 0 4px,
+    transparent 4px 8px
+  );
 }
 
 .timeline-seg.duty {
@@ -4369,6 +4388,58 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 0 6px;
 }
 
+/* 结束时刻：文本框 + 右侧时钟按钮。原生 time 控件填不进 24:00（值域到 23:59），
+   所以框里能手打 24:00 / 2400；时钟按钮位置上盖一个透明的原生 time 控件，
+   点它照样弹系统选择器，用起来和起始时刻一样。 */
+.member-times .time-field {
+  position: relative;
+  flex: 0 0 auto;
+  width: 96px;
+}
+
+.member-times .time-field .input {
+  width: 100%;
+  padding-right: 26px;
+}
+
+.time-field-pick {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  pointer-events: none;
+  transition: color 0.15s;
+}
+
+.time-field-pick:hover {
+  color: var(--text);
+}
+
+.time-field-pick input[type="time"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  opacity: 0;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+/* 时刻框里选中的小时 / 分钟用系统高亮色（蓝），和原生 time 控件一致 ——
+   全局 ::selection 是 10% 的主题淡色，落在输入框里看着像根本没选中 */
+.member-times .time-field .input::selection {
+  background: Highlight;
+  color: HighlightText;
+}
+
 .member-time-sep {
   font-size: 12px;
   color: var(--muted-soft);
@@ -4398,23 +4469,19 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--muted-soft);
 }
 
+/* 工时只读：由起止时刻算出来，右对齐成「5 小时」，和上面那排时刻输入框同一档字号 */
 .member-hours {
   display: flex;
   align-items: center;
-  gap: 5px;
-  width: 92px;
+  /* 居中而不是右贴：右对齐会紧挨删除按钮，左边空一大块，看着像掉队了 */
+  justify-content: center;
+  /* 行是 align-items: flex-end（输入框更高），这行文字得自己居中才对得齐框里的时刻 */
+  align-self: center;
+  width: 76px;
   flex-shrink: 0;
-}
-
-.member-hours input {
-  flex: 1;
-  min-width: 0;
-}
-
-.member-hours span {
-  flex: none;
   font-size: 12px;
   color: var(--muted-soft);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 均衡组成员行的「下班后」：和换班行的时刻 / 工时同高，不额外撑高整行 */
@@ -5254,5 +5321,278 @@ input[type='number']::-webkit-inner-spin-button {
      但宽度仍不够放「（可选）」，藏掉它，省略号才不至于卡在括号上。 */
   .probe-opt {
     display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- 更换 EIP */
+
+/* 四步条：编号 + 文案，当前步实心、走过的一步打勾。手机上折成两行也不挤 */
+.eip-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+}
+.eip-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--panel-inset);
+}
+.eip-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--panel-solid);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.eip-step.done {
+  color: var(--ink-soft);
+}
+.eip-step.done .eip-step-num {
+  background: var(--green-soft);
+  border-color: transparent;
+  color: var(--green);
+}
+.eip-step.on {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+.eip-step.on .eip-step-num {
+  background: var(--green);
+  border-color: transparent;
+  color: #fff;
+}
+
+/* 配置清单：左右两排（一行放两组），值太长就省略号，完整值放 title */
+.eip-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--panel-solid);
+}
+.eip-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+.eip-kv-row:nth-child(even) {
+  border-right: none;
+}
+/* 最后一行（含只有一项的情况）去掉底边，别在圆角里多一条线 */
+.eip-kv-row:nth-last-child(-n + 2) {
+  border-bottom: none;
+}
+.eip-kv-key {
+  flex: 0 0 40%;
+  color: var(--muted);
+}
+.eip-kv-value {
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: right;
+  color: var(--ink-soft);
+  font-family: ui-monospace, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 第 3 步的两个处置选项：整块可点，选中描边 + 淡绿底 */
+.eip-choices {
+  display: grid;
+  gap: 8px;
+}
+.eip-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.eip-choice:hover {
+  border-color: var(--line-strong);
+}
+.eip-choice.on {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+.eip-choice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+.eip-choice.on .eip-choice-head {
+  color: var(--green);
+}
+.eip-choice-body {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.eip-choice-note {
+  font-size: 11px;
+  color: var(--muted-soft);
+}
+
+/* 执行中的进度：标题一行、IP 流向一行、日志最后 8 条 */
+.eip-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.eip-ip-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.eip-log {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-inset);
+  font-size: 12px;
+  color: var(--muted);
+  /* 流程多的时候要能往回翻：固定高度 + 内部滚动条，不截断内容 */
+  max-height: min(260px, 34vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.eip-log-row {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0;
+  line-height: 1.5;
+}
+.eip-log-time {
+  flex: 0 0 auto;
+  font-family: ui-monospace, Consolas, monospace;
+  color: var(--muted-soft);
+}
+
+/* 卡片上的「旧 IP 已保留」行：一行文字 + 两个小按钮，不占额外卡片高度 */
+.eip-kept-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: nowrap;
+  /* 卡片窄（三列时约 317px）：间距收紧一点，文字才排得下一整行 */
+  gap: 4px;
+  padding: 6px 6px;
+  /* 旧 IP 没处理就一直在计费：红虚线提醒尽早回退或释放 */
+  border: 1px dashed var(--red);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.eip-kept-text {
+  /* 桌面一行排下：文字吃剩余宽度、超长省略，按钮固定不压缩 */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 两个按钮做成和「地址 / 域名」胶囊同一套小药丸：ghost 在红虚线框里既没边框也没
+   底色，浅色主题下只剩一片白字，边界全靠眼力。这里沿用胶囊的 --line + --panel-inset，
+   只把高度压到 22px，比 27px 的小按钮再省 5px 纵向空间。 */
+.eip-kept-row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  height: 22px;
+  /* 8px 内边距是量出来的：三列最窄时行宽 283px，9px 会让文字只剩 140.9px、
+     刚好卡在需要的 141px 上，换台机器就会截成省略号 */
+  padding: 0 8px;
+  gap: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-inset);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+/* 图标跟胶囊里的域名图标一样压低一档，不抢文字 */
+.eip-kept-row .btn svg {
+  flex: none;
+  opacity: 0.75;
+}
+/* 悬停只把边框和文字各提一档：换 --fill-subtle 这类实色底，玻璃主题下药丸会
+   突然变成一块白片，跟 IP 胶囊的透明感脱节 */
+.eip-kept-row .btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  box-shadow: none;
+}
+
+/* 更窄的小手机（≤400px）把文字和药丸按同一档缩小，仍然保持在**一行**：
+   11px 文字 + 20px 药丸，320px 视口下也放得下，不再折行错位 */
+@media (max-width: 400px) {
+  .eip-kept-row {
+    padding: 5px 6px;
+  }
+  .eip-kept-text {
+    font-size: 11px;
+  }
+  .eip-kept-row .btn {
+    height: 20px;
+    padding: 0 7px;
+    font-size: 11px;
+    gap: 3px;
+  }
+  .eip-kept-row .btn svg {
+    width: 11px;
+    height: 11px;
+  }
+}
+
+@media (max-width: 700px) {
+  /* 手机上两列会把值挤成省略号，退回单列 */
+  .eip-kv {
+    grid-template-columns: 1fr;
+  }
+  /* 手机单列卡片比桌面三列还宽（390 视口约 328px），这行天然能排成一行，
+     不需要再退回上下两行 */
+  .eip-kv-row {
+    border-right: none;
+  }
+  .eip-kv-row:nth-last-child(-n + 2) {
+    border-bottom: 1px solid var(--line);
+  }
+  .eip-kv-row:last-child {
+    border-bottom: none;
   }
 }

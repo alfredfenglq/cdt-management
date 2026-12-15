@@ -332,6 +332,66 @@ def _titled(kind: str, emoji: str, title: str, body: str) -> notify.Message:
     return _message(kind, f"{emoji} <b>{title}</b>", title, body)
 
 
+def eip_replace(
+    event: str,
+    label: str,
+    *,
+    success: bool = True,
+    instance_id: str = "",
+    region_id: str = "",
+    from_ip: str = "",
+    to_ip: str = "",
+    ip: str = "",
+    ddns: str = "",
+    bandwidth: str = "",
+    peer_label: str = "",
+    peer_ip: str = "",
+    peer_state: str = "",
+    reason: str = "",
+    warning: str = "",
+) -> notify.Message:
+    """更换 IP / 回退 IP / 释放 IP 报告。版式跟换班、均衡通知一致：
+    标题 `CDT {事件}报告（实例：别名）`，正文一行一个 `┃ 图标 字段：值`，末尾分隔线。
+
+    三类动作共用一套字段：`🌐 IP` 永远是**当前生效的那张**，`peer` 行永远是
+    **另一张的下场**——更换时是旧 IP（已释放 / 已保留），回退时是那张被释放的
+    新 IP，释放旧 IP 时是旧 IP。这样四种情形都是「一个 IP + 一个去向」，行数固定，
+    不会再出现回退报告比更换报告少一行的情况。
+
+    图标不再复用 📦（那是实例的图标）：保留用 🔙，释放用 🗑。
+    对外一律说「IP」—— 用户只关心公网地址变了没有。
+    """
+    icon = "✅" if success else "⚠️"
+    title = f"CDT {event}报告（实例：{label or '—'}）"
+    lines: list[str] = []
+    if not success:
+        lines += [f"❌ <b>{reason or '未知原因'}</b>", ""]
+    elif from_ip and to_ip:
+        lines += [f"🌐 <b>{from_ip} → {to_ip}</b>", ""]
+    lines.append(f"🖥 {label or '—'}")
+    if instance_id:
+        lines.append(f"┃ 📦 实例：<code>{instance_id}</code>")
+    if region_id:
+        lines.append(f"┃ 📍 地域：{REGION_LABELS.get(region_id, region_id)}")
+    if not success and from_ip:
+        lines.append(f"┃ 🌐 当前 IP：{from_ip}")
+    elif success and ip:
+        lines.append(f"┃ 🌐 IP：{ip}")
+    if ddns:
+        lines.append(f"┃ ☁️ DDNS：{ddns}")
+    if bandwidth:
+        lines.append(f"┃ 📶 带宽：{bandwidth}")
+    if peer_label and (peer_ip or peer_state):
+        # 保留的用回退箭头，释放掉的用垃圾桶：一眼能看出那张 IP 还在不在
+        peer_icon = "🔙" if "保留" in peer_state else "🗑"
+        detail = f"{peer_ip} {peer_state}".strip() if peer_ip else peer_state
+        lines.append(f"┃ {peer_icon} {peer_label}：{detail}")
+    if warning:
+        lines.append(f"┃ ⚠️ 注意：{warning}")
+    lines.append(SEP)
+    return _titled("eip_replace", icon, title, "\n".join(lines))
+
+
 # --------------------------------------------------------------------------
 # 块
 # --------------------------------------------------------------------------

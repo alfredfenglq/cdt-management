@@ -69,6 +69,7 @@ export type Server = {
   id: number
   label: string
   access_key_masked: string
+  access_key_id_masked: string
   region_id: string
   site: SiteType
   instance_id: string
@@ -102,6 +103,50 @@ export type Server = {
   billing: Billing
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */
   dns_record?: string
+  /** 最近一条更换 IP 的任务；没有记录时为 null */
+  eip?: EipState | null
+}
+
+/** 实例摘要里的 IP 任务状态（与 EipOperation 相比只留卡片要用的几个字段） */
+export type EipState = {
+  /** 正在执行：卡片禁用启停，避免在切换窗口里动这台实例 */
+  pending: boolean
+  stage: string
+  old_ip: string
+  new_ip: string
+  /** 旧 IP 还留在账号里：卡片上给「退回旧 IP / 释放旧 IP」两个入口 */
+  old_kept: boolean
+}
+
+/** 更换 IP 的预览：一次阿里云调用换来的当前配置 + 与这次确认绑定的校验值 */
+export type EipPreview = {
+  old_ip: string
+  fields: Record<string, string>
+  /** 确认值；空串表示这次预览没通过（看 problem） */
+  confirmation: string
+  /** 可读的失败原因。预览接口永远返回 200，失败写在这里 */
+  problem: string
+  bandwidth_package_id: string
+  /** 命中 60 秒缓存：前端据此不必提示「刚查过」 */
+  cached: boolean
+}
+
+/** 更换 IP 的任务快照 */
+export type EipOperation = {
+  event: EventItem | null
+  old_ip: string
+  new_ip: string
+  reason: string
+  warning: string
+  pending: boolean
+  dry_run: boolean
+  /** 本次选的是「保留旧 IP」还是「换完释放」 */
+  keep_old: boolean
+  /** 旧 IP 现在还在账号里（保留、且没被退回或释放） */
+  old_kept: boolean
+  can_rollback: boolean
+  can_release_old: boolean
+  stage: string
 }
 
 export type Keepalive = {
@@ -137,8 +182,11 @@ export type ShiftMember = {
   server_id: number
   position: number
   hours: number
-  /** 一月一轮：本月该成员连上多少天（0 = 没排上，历史超额数据才会出现） */
+  /** 一月一轮：本月该成员连上多少天（派生值 = 止日 - 起日 + 1） */
   days: number
+  /** 一月一轮：本月从几号上到几号（1–31，含首尾）。0 = 没排上 */
+  start_day: number
+  end_day: number
   /** 这一班怎么写：月模式「1–15 日」、时刻表「08:00–20:00」；空串＝按小时累加 */
   span_label: string
   enabled: boolean
@@ -158,8 +206,12 @@ export type ShiftGroup = {
   failover_enabled: boolean
   /** 排班周期：day = 一天一轮（按小时 / 固定时刻），month = 一月一轮（按天） */
   cycle: 'day' | 'month'
-  /** 一月一轮的换班时刻（HH:MM），一天一轮固定为 00:00 */
+  /** 一月一轮的换班时刻（HH:MM），一天一轮固定为 00:00；运行窗口上线后废弃，仅兼容老数据 */
   switch_time: string
+  /** 一月一轮的组级运行窗口（HH:MM）：每天从 window_start 开机到 window_end 停机。
+   *  00:00/00:00 = 全天；终点早于起点 = 跨午夜（09:00–次日 01:00），月末自然溢出次月。 */
+  window_start: string
+  window_end: string
   ddns_record: string
   anchor_at: number
   cycle_hours: number
@@ -169,6 +221,12 @@ export type ShiftGroup = {
   next_switch_at: number
   phase: string
   phase_label: string
+  /** 空档期：排班表没安排当班，全组停机；此时 next_switch_at 是空档结束时刻 */
+  gap?: boolean
+  /** 排不满的那一截有多长：时刻表模式是小时（如 8），月模式恒为 0 */
+  gap_hours?: number
+  /** 一月一轮排不满当月时缺的天数（2 月填到 30 号已被截断，不算空档） */
+  gap_days?: number
   /** 实时状态：按「实际状态 vs 排班表」判出来的，界面徽章用它而不是 phase */
   state: string
   state_label: string
@@ -259,6 +317,7 @@ export type Overview = {
     telegram: boolean
     email: boolean
     webhook: boolean
+    bark: boolean
   }
   events: EventItem[]
 }
@@ -329,6 +388,15 @@ export type Settings = {
     headers_configured: boolean
     body: string
   }
+  bark: {
+    enabled: boolean
+    url: string
+    device_key_configured: boolean
+    group: string
+    sound: string
+    basic_username: string
+    basic_password_configured: boolean
+  }
   channels: string[]
   sdk_ready: boolean
   dry_run: boolean
@@ -349,6 +417,7 @@ export function emptyServer(): Server {
     id: 0,
     label: '',
     access_key_masked: '',
+    access_key_id_masked: '',
     region_id: 'cn-hongkong',
     site: 'china',
     instance_id: '',

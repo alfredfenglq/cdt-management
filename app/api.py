@@ -10,6 +10,7 @@ import logging
 import math
 import threading
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from . import (
     billing,
     ddns,
     dns,
+    eip,
     messages,
     notify,
     owners,
@@ -45,6 +47,8 @@ from .shift import (
     actual_duty,
     current_member_index,
     engine,
+    gap_summary,
+    is_gap_group,
     keepalive_window,
     member_span_label,
     next_switch_at,
@@ -64,19 +68,20 @@ PHASE_LABELS = {
 }
 
 # 换班组徽章：说「此刻真实状态」，而不是上一轮写进库的阶段。
-# 手动把当班关掉、换班还没落地、被抢占正在拉起，界面上都要如实显示。
+#
+# 只留用户扫一眼需要知道的 8 种。下面这些中间态刻意合并掉了：
+#   - 手动换班 / 抢占恢复 / 状态没读到 → 都归「换班中」（系统正在把状态摆正，
+#     过程细节在事件里，徽章上说三遍只是噪音）
+#   - 熔断停机 / 超限停机 → 都归「已停机」（都是流量保护主动停的，原因看事件）
 GROUP_STATES = {
     "scheduled": "正常排班中",
     "switching": "换班中",
     "failover": "故障转移中",
-    "manual": "手动换班中",
-    "recovering": "恢复中",
-    "breaker": "已熔断停机",
-    "limit_stop": "已超限停机",
+    "stopped": "已停机",
     "error": "换班异常",
     "disabled": "已停用",
+    "gap": "空档中",
     "idle": "待排班",
-    "unknown": "状态未知",
 }
 
 
@@ -89,39 +94,42 @@ def group_state(
 ) -> str:
     """按「实际状态 vs 排班表」判当前状态，供界面徽章使用。
 
-    优先级：停用 / 待排班 / 异常 / 熔断 → 状态未知 → 换班或恢复中 →
-    故障转移或手动换班（整段班次都算）→ 正常排班中。
-    下次正常换班会开新班次（新的 run），手动 / 故障转移的标记随之清零。
+    优先级：停用 / 待排班 / 异常 / 已停机 → 换班中 → 故障转移（整段班次都算）
+    → 正常排班中。下次正常换班会开新班次（新的 run），故障转移标记随之清零。
     """
     if not group.get("enabled"):
         return "disabled"
-    if not picked or len(members) < 2:
+    if not picked:
+        # 空档期：排班表没安排当班，全组停机是预期状态，别报成「待排班」
+        return "gap" if len(members) >= 2 and is_gap_group(group) else "idle"
+    if len(members) < 2:
         return "idle"
 
     phase = str(run.get("phase") or "")
     if phase == PHASE_ERROR:
         return "error"
-    if phase == PHASE_BREAKER:
-        return "breaker"
-    # 超限停机不等于熔断：熔断是全组都没法接、全部停掉；这里只是当班自己超了阈值。
-    # 分开报，否则界面说「已熔断」、事件说「当班流量超限停机」，两个结论打架。
-    if phase == PHASE_LIMIT_STOP:
-        return "limit_stop"
+    # 熔断（全组都接不了）和超限（当班自己超了）都是流量保护主动停机，
+    # 徽章上只报「已停机」，具体是哪一种看事件标题
+    if phase in (PHASE_BREAKER, PHASE_LIMIT_STOP):
+        return "stopped"
 
     duty_id = int(picked[0]["server_id"])
     duty = servers.get(duty_id) or {}
     duty_status = str(duty.get("instance_status") or "")
     if not duty_status:
-        return "unknown"
+        # 状态还没读到：引擎下一轮就会同步，界面按「换班中」处理，
+        # 既不误报「正常排班中」，也不用单独造一个吓人的「状态未知」
+        return "switching"
 
-    # 覆盖来源：故障转移 / 手动换班会在整段班次里换掉当班，颜色据此走
-    override = "failover" if run.get("failover") else "manual" if run.get("manual") else ""
+    # 覆盖来源：故障转移会在整段班次里换掉当班，颜色据此走。
+    # 手动换班不单独成状态 —— 人点的切换和自动切换在徽章上是同一件事。
+    override = "failover" if run.get("failover") else ""
 
     if duty_status in TRANSIENT_STATUS:
         return override or "switching"
     if duty_status != "Running":
         # 该跑却没跑：被抢占或被手动关机，引擎正拉起
-        return "recovering"
+        return override or "switching"
     unknown_member = False
     for member in members:
         other_id = int(member["server_id"])
@@ -136,7 +144,7 @@ def group_state(
             unknown_member = True
     if unknown_member:
         # 有成员状态还没读到：不知道它停没停，不能报「正常排班中」
-        return "unknown"
+        return override or "switching"
     return override or "scheduled"
 
 
@@ -187,6 +195,13 @@ SETTING_LABELS = {
     "notify_wh_method": "Webhook 方法",
     "notify_wh_body": "Webhook 请求体",
     "notify_wh_headers": "Webhook 请求头",
+    "notify_bark_enabled": "Bark 开关",
+    "notify_bark_url": "Bark 地址",
+    "notify_bark_device_key": "Bark 设备密钥",
+    "notify_bark_group": "Bark 分组",
+    "notify_bark_sound": "Bark 铃声",
+    "notify_bark_basic_username": "Bark 认证账号",
+    "notify_bark_basic_password": "Bark 认证密码",
     "admin_username": "用户名",
     "admin_password": "登录密码",
 }
@@ -281,6 +296,18 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         put("notify_wh_body", wh.get("body"))
         if wh.get("headers"):
             cfg["notify_wh_headers"] = str(wh["headers"])
+
+    bark = payload.get("bark") or {}
+    if bark:
+        put_bool("notify_bark_enabled", bark.get("enabled"))
+        put("notify_bark_url", bark.get("url"))
+        put("notify_bark_group", bark.get("group"))
+        put("notify_bark_sound", bark.get("sound"))
+        put("notify_bark_basic_username", bark.get("basic_username"))
+        if bark.get("device_key"):
+            cfg["notify_bark_device_key"] = str(bark["device_key"])
+        if bark.get("basic_password"):
+            cfg["notify_bark_basic_password"] = str(bark["basic_password"])
 
     return cfg
 
@@ -449,11 +476,12 @@ def _member_labels(members: list[dict[str, Any]]) -> dict[int, str]:
 
 
 def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
-    """时刻表必须把一天盖满，且任何一分钟只归一台。
+    """时刻表允许留空档，但任何一分钟最多归一台。
 
-    引擎是「按成员登记顺序取第一个命中」：重叠时后写的那段被静默吃掉，空档时
-    兜底给第一台 —— 界面上画的表和引擎实际跑的表不是一回事，还一声不吭。这类
-    配置错误只能靠保存时拦住，宁可不保存，也不让它悄悄跑一台不相干的机器。
+    空档（没排到的时段）是合法配置：全组按各自的「下班后」动作处理，面板会标出
+    「X:XX–Y:YY 空档」。所以这里只拦两种真正的错误：区间重叠、起止相同。
+    重叠必须拦 —— 引擎是「按成员登记顺序取第一个命中」，后写的那段会被静默吃掉，
+    界面上画的表和引擎实际跑的表不是一回事。
     """
     spans: list[tuple[int, int]] = []
     for member in members:
@@ -472,12 +500,21 @@ def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
         for m in members
     ]
 
+    # 「最后一位」= 起得最晚的那段（start 最大），只有它允许跨午夜溢出到次日凌晨
+    last_index = max(range(len(spans)), key=lambda i: spans[i][0])
+
     owner = [-1] * 1440
     for index, (start, end) in enumerate(spans):
         if start == end:
             raise ValueError(f"「{texts[index][0]}」的起止时刻不能相同")
-        # 结束早于开始视为跨天到次日（例如 21:00–09:00 覆盖 21:00–24:00 与次日 00:00–09:00；
-        # end == 00:00 表示到午夜 24:00），只要全组无重叠且合计刚好覆盖 24 小时（1440 分钟）即可。
+        # 排班表就是一天 0–24 点之内切分，只有「最后一位」可以跨午夜溢出几小时到
+        # 次日凌晨（22:00–02:00）。中间的成员跨天会把当天 0–24 点切成两段隔天的区间，
+        # 面板、通知、引擎三处含义对不上，所以仍拒绝。结束 00:00 是「到午夜」，不算跨天。
+        if end < start and end != 0 and index != last_index:
+            raise ValueError(
+                f"「{texts[index][0]}」{texts[index][1]} 的结束时刻早于"
+                "开始时刻；只有当天最后一班可以跨午夜，到午夜请把结束填成 24:00"
+            )
         ranges = [(start, 1440), (0, end)] if end < start else [(start, end)]
         for lo, hi in ranges:
             for minute in range(lo, hi):
@@ -490,26 +527,12 @@ def _validate_timetable_coverage(members: list[dict[str, Any]]) -> None:
                     )
                 owner[minute] = index
 
-    minute = 0
-    while minute < 1440:
-        if owner[minute] >= 0:
-            minute += 1
-            continue
-        begin = minute
-        while minute < 1440 and owner[minute] < 0:
-            minute += 1
-        raise ValueError(
-            f"排班表在 {_fmt_minute(begin)}–{_fmt_minute(minute)} 没有安排当班，"
-            "一天 24 小时要刚好分完"
-        )
-
 
 def _validate_group_timetable(payload: dict[str, Any]) -> None:
-    """时刻表只有「全组都填」和「全组都不填」两种合法状态，填了就必须无重叠且盖满 24 小时。
+    """一天一轮就是一张当天 0–24 点的排班表：每台启用成员都得有起止时刻。
 
-    支持跨天时段（如 09:00–21:00 与 21:00–09:00）；end_time 为 24:00 时归一化为 00:00。
-    只填一部分时引擎的 _is_timetable_group 会判定「没用时刻表」，静默退回
-    按小时轮换，界面上却还显示着时刻 —— 宁可拒绝保存，也不让它悄悄降级。
+    只填一部分就拒绝保存 —— 宁可报错，也不让引擎排出一张和界面对不上的表。
+    全都没填的按老写法处理（repo 会从 0 点起按小时数依次排开），这里放行。
     """
     all_members = [m for m in (payload.get("members") or []) if isinstance(m, dict)]
     # 24:00 是「到午夜」的自然写法，等价于 00:00（跨天区间的终点）。
@@ -524,7 +547,7 @@ def _validate_group_timetable(payload: dict[str, Any]) -> None:
         if str(m.get("start_time") or "").strip() and str(m.get("end_time") or "").strip()
     ]
     if filled and len(filled) != len(members):
-        raise ValueError("要么每台成员都填起止时刻，要么全部留空（按班次时长轮换）")
+        raise ValueError("要么每台成员都填起止时刻，要么全部留空（从 0 点起按小时数依次排）")
     if filled:
         _validate_timetable_coverage(members)
 
@@ -565,6 +588,39 @@ def _keepalive_window(payload: dict[str, Any]) -> tuple[str, str, int, int]:
             raise ValueError("运行日期的结束日不能早于开始日（不支持跨月）")
 
     return start_raw, end_raw, start_day, end_day
+
+
+def _eip_guard(handler):
+    """换 IP 执行期间不接受并发的写操作：省得两边同时动同一台实例。"""
+
+    @wraps(handler)
+    def guarded(*args, **kwargs):
+        with eip.shared() as allowed:
+            if not allowed:
+                raise HTTPException(status_code=409, detail="正在更换 IP，请稍后重试")
+            return handler(*args, **kwargs)
+
+    return guarded
+
+
+def _check_eip_server(server_id: int, *, include_cleanup: bool = False) -> None:
+    if server_id in eip.pending_ids(critical=not include_cleanup):
+        raise HTTPException(status_code=409, detail="此实例正在更换 IP 或清理 IP")
+
+
+def _check_eip_group(group: dict[str, Any] | None, members: list[int] | None = None) -> None:
+    blocked = eip.pending_ids(critical=True)
+    if eip.group_pending(group, blocked) or blocked.intersection(members or []):
+        raise HTTPException(status_code=409, detail="组内有实例正在更换 IP")
+
+
+def _check_eip_dns(row: dict[str, Any] | None, kind: str = "", target_id: int = 0) -> None:
+    blocked = eip.pending_ids(critical=True)
+    saved = row or {}
+    if eip.target_pending(kind, target_id, blocked) or eip.target_pending(
+        str(saved.get("target_kind") or ""), int(saved.get("target_id") or 0), blocked,
+    ):
+        raise HTTPException(status_code=409, detail="域名关联的实例正在更换 IP")
 
 
 def _managed_map() -> dict[int, dict[str, Any]]:
@@ -640,6 +696,7 @@ def server_summary(
     server: dict[str, Any],
     managed: dict[int, dict[str, Any]] | None = None,
     dns_map: dict[int, list[str]] | None = None,
+    eip_states: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     used = server.get("traffic_used")
     quota_raw = server.get("quota_gb")
@@ -649,6 +706,7 @@ def server_summary(
         "id": server.get("id"),
         "label": server.get("label") or "",
         "access_key_masked": server.get("access_key_masked") or "",
+        "access_key_id_masked": server.get("access_key_id_masked") or "",
         "region_id": server.get("region_id") or "",
         "site": repo.normalize_site(server.get("site")),
         "instance_id": server.get("instance_id") or "",
@@ -676,6 +734,10 @@ def server_summary(
         "billing": billing.summary_of(server),
         # 绑定的 DNS 域名（可能有多条，用顿号连起来）；空串表示这台机器没占任何记录
         "dns_record": "、".join((dns_map or {}).get(int(server.get("id") or 0), [])),
+        # 更换 IP 的最近一条任务：pending 时卡片禁用启停，old_kept 时给出「退回/释放」入口
+        "eip": (eip_states or {}).get(
+            (str(server.get("instance_id") or ""), str(server.get("region_id") or ""))
+        ),
     }
 
 
@@ -696,6 +758,7 @@ def _group_payload(
     run = repo.get_run(int(group["id"]), slot_key) or {} if picked else {}
     nxt = next_switch_at(group, now_ts)
     servers = {int(s["id"]): s for s in repo.list_servers()}
+    eip_states = eip.summaries()
 
     member_payload = []
     for member in group.get("members") or []:
@@ -707,21 +770,27 @@ def _group_payload(
                 "position": member["position"],
                 "hours": member["hours"],
                 "days": member.get("days") or 0,
-                # 这一班在人眼里的写法：月模式「1–15 日」、时刻表「08:00–20:00」，
-                # 空串表示走老的小时累加模式，界面自己退回「N 小时」
+                # 一月一轮的起止日（1–31）：界面直接读它渲染，不再自己按天数推算，
+                # 否则月中空档一出现，界面算出来的段和引擎排出来的表就对不上。
+                "start_day": member.get("start_day") or 0,
+                "end_day": member.get("end_day") or 0,
+                # 这一班在人眼里的写法：月模式「1–15 日」、一天一轮「08:00–20:00」，
+                # 空串只在数据缺时刻时出现，界面自己退回「N 小时」
                 "span_label": member_span_label(group, member, now_ts),
                 "slot_name": member.get("slot_name") or "",
                 "start_time": member.get("start_time") or "",
                 "end_time": member.get("end_time") or "",
                 "enabled": bool(member["enabled"]),
                 "is_duty": int(member["server_id"]) == duty_id,
-                "server": server_summary(server, managed, (books or {}).get("servers"))
+                "server": server_summary(server, managed, (books or {}).get("servers"), eip_states)
                 if server
                 else None,
             }
         )
 
     state = group_state(group, run, picked, members, servers)
+    # 空档长度交给引擎算：它最清楚时刻表怎么分、月表怎么截断
+    gap_hours, gap_days = gap_summary(group, now_ts)
 
     return {
         "id": group["id"],
@@ -729,8 +798,11 @@ def _group_payload(
         "enabled": bool(group.get("enabled")),
         "failover_enabled": bool(group.get("failover_enabled")),
         "cycle": str(group.get("cycle") or "day"),
-        # 一月一轮的换班时刻；一天一轮的组固定是 00:00（前端据此决定显不显示输入框）
+        # 一月一轮的换班时刻（兼容老数据）；运行窗口上线后前端改读 window_start/end
         "switch_time": str(group.get("switch_time") or "00:00"),
+        # 组级运行窗口（一月一轮）：每天开机时段，00:00/00:00 = 全天，终点早于起点 = 跨午夜
+        "window_start": str(group.get("window_start") or "00:00"),
+        "window_end": str(group.get("window_end") or "00:00"),
         # 绑定关系在 DNS 页维护，这里只是读出来显示（可能有多条，顿号连接）
         "ddns_record": "、".join((books or {}).get("groups", {}).get(int(group["id"]), [])),
         "anchor_at": group.get("anchor_at") or 0,
@@ -741,6 +813,11 @@ def _group_payload(
         "next_switch_at": int(nxt) if nxt else 0,
         "phase": run.get("phase") or "pending",
         "phase_label": PHASE_LABELS.get(run.get("phase") or "pending", "待执行"),
+        # 空档期：当班为空，next_switch_at 就是空档结束、下一班开始的时刻
+        "gap": bool(not picked and is_gap_group(group)),
+        # 排不满的那一截有多长：时间轴画灰色段、元信息行写「空档 N 小时 / N 天」
+        "gap_hours": gap_hours,
+        "gap_days": gap_days,
         "state": state,
         "state_label": GROUP_STATES.get(state, "状态未知"),
         "note": run.get("note") or "",
@@ -859,6 +936,7 @@ def register(app: FastAPI) -> None:
         books = dns.record_books()
         # 卡片上的域名框：本机自己绑的 + 它所在换班组「当班时」的域名
         cards = dns.books_for_cards(now.timestamp(), books)
+        eip_states = eip.summaries()
 
         return {
             "now": now.isoformat(),
@@ -875,7 +953,7 @@ def register(app: FastAPI) -> None:
             "brand": settings.BRAND,
             "repo": settings.REPO,
             "servers": [
-                server_summary(s, managed, cards) for s in repo.list_servers()
+                server_summary(s, managed, cards, eip_states) for s in repo.list_servers()
             ],
             "keepalives": [
                 {
@@ -930,11 +1008,24 @@ def register(app: FastAPI) -> None:
         managed = _managed_map()
         # 与 overview 一致：换班组绑定的域名只挂在「此刻当班」那台的卡片上
         cards = dns.books_for_cards()
-        return {"items": [server_summary(s, managed, cards) for s in repo.list_servers()]}
+        eip_states = eip.summaries()
+        return {"items": [server_summary(s, managed, cards, eip_states) for s in repo.list_servers()]}
 
     @app.post("/api/v1/servers")
+    @_eip_guard
     def save_server(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        server_id = int(payload.get("id") or 0)
+        if server_id in eip.pending_ids():
+            # 换 IP 期间改这三项会让任务认不出实例，直接拒绝，其余字段照常可改
+            current = repo.get_server(server_id) or {}
+            access_key_id = str(payload.get("access_key_id") or "").strip() or current.get("access_key_id")
+            if access_key_id != current.get("access_key_id") or any(
+                str(payload.get(key) or "").strip() != current.get(key) for key in ("instance_id", "region_id")
+            ):
+                raise HTTPException(
+                    status_code=409, detail="公网 IP 操作收尾前不能修改 AccessKey ID、实例 ID 或地域",
+                )
         return {"id": repo.upsert_server(payload)}
 
     @app.post("/api/v1/servers/reorder")
@@ -960,8 +1051,10 @@ def register(app: FastAPI) -> None:
         return {"ok": True}
 
     @app.post("/api/v1/servers/{server_id}/refresh")
+    @_eip_guard
     def refresh_server(request: Request, server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_server(server_id, include_cleanup=True)
         return engine.refresh(server_id)
 
     @app.post("/api/v1/servers/{server_id}/billing")
@@ -976,13 +1069,48 @@ def register(app: FastAPI) -> None:
         return snapshot
 
     @app.post("/api/v1/servers/{server_id}/actions/{action}")
+    @_eip_guard
     def server_action(request: Request, server_id: int, action: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_server(server_id)
         return engine.manual_action(server_id, action)
 
     @app.get("/api/v1/servers/{server_id}/samples")
     def server_samples(server_id: int, hours: int = 72, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         return {"items": repo.list_samples(server_id, max(1, min(hours, 720)))}
+
+    # -- 更换 IP -------------------------------------------------------
+    # 预览只打一次阿里云接口、自己吞超时，所以永远 200：前端据 problem 字段提示重试，
+    # 不再靠 HTTP 502 报错（经 Cloudflare 隧道时 502 会让弹窗整个失败）。
+    @app.get("/api/v1/servers/{server_id}/replace-eip")
+    def eip_status(server_id: int, event_id: int = 0, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return {"operation": eip.status(server_id, event_id)}
+
+    @app.get("/api/v1/servers/{server_id}/replace-eip/preview")
+    @_eip_guard
+    def eip_preview(server_id: int, force: int = 0, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        # force=1 用于「重新查询」：绕过 60 秒缓存，直接打一次阿里云
+        return eip.preview(server_id, force=bool(force))
+
+    @app.post("/api/v1/servers/{server_id}/replace-eip", status_code=202)
+    def replace_eip(request: Request, server_id: int, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        return {"operation": eip.enqueue(
+            server_id, str(payload.get("request_id") or ""), str(payload.get("expected_ip") or ""),
+            str(payload.get("confirmation") or ""), keep_old=bool(payload.get("keep_old")),
+        )}
+
+    @app.post("/api/v1/servers/{server_id}/replace-eip/rollback", status_code=202)
+    def rollback_eip(request: Request, server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        """把旧 IP 绑回去、新 IP 释放掉（只对「保留旧 IP」的换法有效）。"""
+        require_csrf(request)
+        return {"operation": eip.request_rollback(server_id)}
+
+    @app.post("/api/v1/servers/{server_id}/replace-eip/release-old", status_code=202)
+    def release_old_eip(request: Request, server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        """释放「保留下来」的旧 IP，结束这次更换。"""
+        require_csrf(request)
+        return {"operation": eip.request_release_old(server_id)}
 
     # -- 流量探针（vnstat，可选） ----------------------------------------
     # 这一组是**可选高级项**：不生成令牌的实例 probe_last_at 恒为 0，
@@ -1202,14 +1330,21 @@ def register(app: FastAPI) -> None:
         return {"ok": True}
 
     @app.post("/api/v1/keepalives/{keepalive_id}/toggle")
+    @_eip_guard
     def toggle_keepalive(request: Request, keepalive_id: int, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        item = repo.get_keepalive(keepalive_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="保活配置不存在")
+        _check_eip_server(int(item["server_id"]))
         repo.set_keepalive_enabled(keepalive_id, bool(payload.get("enabled", True)))
         return {"ok": True}
 
     @app.delete("/api/v1/keepalives/{keepalive_id}")
+    @_eip_guard
     def remove_keepalive(request: Request, keepalive_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_server(int((repo.get_keepalive(keepalive_id) or {}).get("server_id") or 0))
         repo.delete_keepalive(keepalive_id)
         return {"ok": True}
 
@@ -1261,8 +1396,10 @@ def register(app: FastAPI) -> None:
         return engine.dissolve_group(group_id)
 
     @app.post("/api/v1/groups/{group_id}/switch")
+    @_eip_guard
     def switch_group(request: Request, group_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_group(repo.get_group(group_id))
         return {"result": engine.manual_switch(group_id)}
 
     # -- 流量均衡组 -----------------------------------------------------
@@ -1302,8 +1439,10 @@ def register(app: FastAPI) -> None:
         return balance.dissolve_group(group_id)
 
     @app.post("/api/v1/balances/{group_id}/switch")
+    @_eip_guard
     def switch_balance(request: Request, group_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_group(repo.get_balance_group(group_id))
         return {"result": balance.manual_switch(group_id)}
 
     @app.get("/api/v1/dns/options")
@@ -1366,6 +1505,7 @@ def register(app: FastAPI) -> None:
         target_id = int(payload.get("id") or 0)
         if kind and not target_id:
             raise ValueError("请选择绑定目标")
+        _check_eip_dns(None, kind, target_id)
         config = repo.get_settings()
         dns.sync_registry(config)
         # 绑定完立刻同步一次：用户刚把域名指过去，不该等下一轮巡检才生效
@@ -1374,6 +1514,7 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/dns/records/{record}/sync")
     def sync_dns(request: Request, record: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        _check_eip_dns(repo.get_dns_record(record))
         config = repo.get_settings()
         if config.get("ddns_enabled") != "1":
             raise HTTPException(status_code=400, detail="DDNS 未启用，请先在设置里打开")
@@ -1455,6 +1596,15 @@ def register(app: FastAPI) -> None:
                 "method": config.get("notify_wh_method") or "POST",
                 "headers_configured": bool(config.get("notify_wh_headers")),
                 "body": config.get("notify_wh_body") or "",
+            },
+            "bark": {
+                "enabled": config.get("notify_bark_enabled") == "1",
+                "url": config.get("notify_bark_url") or "",
+                "device_key_configured": bool(config.get("notify_bark_device_key")),
+                "group": config.get("notify_bark_group") or "",
+                "sound": config.get("notify_bark_sound") or "",
+                "basic_username": config.get("notify_bark_basic_username") or "",
+                "basic_password_configured": bool(config.get("notify_bark_basic_password")),
             },
             "channels": notify.enabled_channels(config),
             "sdk_ready": aliyun.sdk_ready(),
@@ -1615,6 +1765,18 @@ def register(app: FastAPI) -> None:
             if wh.get("headers"):
                 updates["notify_wh_headers"] = str(wh["headers"])
 
+        bark = payload.get("bark") or {}
+        if bark:
+            put_bool("notify_bark_enabled", bark.get("enabled"))
+            put_str("notify_bark_url", bark.get("url"))
+            put_str("notify_bark_group", bark.get("group"))
+            put_str("notify_bark_sound", bark.get("sound"))
+            put_str("notify_bark_basic_username", bark.get("basic_username"))
+            if bark.get("device_key"):
+                updates["notify_bark_device_key"] = str(bark["device_key"])
+            if bark.get("basic_password"):
+                updates["notify_bark_basic_password"] = str(bark["basic_password"])
+
         bumped_epoch: int | None = None
         new_session_user: str | None = None
         new_username = str(payload.get("new_username") or "").strip()
@@ -1677,7 +1839,7 @@ def register(app: FastAPI) -> None:
                 "detail": notify.safe_error(result.detail, config),
             }
 
-        if channel not in ("telegram", "email", "webhook"):
+        if channel not in ("telegram", "email", "webhook", "bark"):
             raise ValueError("未知渠道")
         message = notify.Message(
             kind="test",

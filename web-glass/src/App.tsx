@@ -27,6 +27,8 @@ import type {
 import Auth from './components/Auth'
 import DashboardView from './components/DashboardView'
 import KeepaliveView from './components/KeepaliveView'
+import EipActionDialog from './components/EipActionDialog'
+import EipDialog from './components/EipDialog'
 import KeepaliveDialog from './components/KeepaliveDialog'
 import ServersView from './components/ServersView'
 import ShiftView from './components/ShiftView'
@@ -60,6 +62,8 @@ type ConfirmRequest = {
   hint?: string
   confirmText?: string
   failText?: string
+  /** 纯提示：只有一个「知道了」，不执行 run */
+  notice?: boolean
   run: () => Promise<void>
 }
 
@@ -188,6 +192,8 @@ export default function App() {
     group: null,
   })
   const [keepalivePicker, setKeepalivePicker] = useState(false)
+  const [eipDialog, setEipDialog] = useState<{ server: Server } | null>(null)
+  const [eipAction, setEipAction] = useState<{ server: Server; action: 'rollback' | 'release' } | null>(null)
   // 单机保活设置页：新建时带 server，编辑时带 item
   const [keepaliveDialog, setKeepaliveDialog] = useState<{
     server: Server | null
@@ -258,13 +264,9 @@ export default function App() {
     if (overview) syncClock(overview)
   }, [overview])
 
-  // 外观：主题是后端存的设置，不是浏览器偏好。首屏已经由后端把真实主题注入
-  // index.html（见 main.py 的 __BOOT_THEME__），loading 阶段不能再 applyTheme ——
-  // 否则已登录用户刷新时会先被这里强制成 light，等 settings 回来再切回去，
-  // 首屏那一下就闪两次。loading 时保留首屏注入值，等 ready 用后端设置对齐；
-  // 只有明确落到登录 / 引导页才固定浅色。
+  // 外观：主题是后端存的设置，不是浏览器偏好。登录页 / 引导页固定浅色，
+  // 登录进来拿到 settings 之后才切到用户选的那一档。
   useEffect(() => {
-    if (phase === 'loading') return
     const mode = phase === 'ready' ? settings?.theme : 'light'
     applyTheme(mode)
     // 只有「跟随系统」才订阅系统深浅变化；选死浅色 / 深色时系统怎么变都不动
@@ -441,6 +443,39 @@ export default function App() {
         toast('实例已删除', 'success')
       },
     })
+  }
+
+  /**
+   * 打开更换 IP 的弹窗。
+   *
+   * 旧 IP 还保留着时直接拦下：再换一次会把当前 IP 也顶掉，被保留的那个就只能
+   * 去阿里云控制台处理了，面板上既回退不了也释放不了。这不是提醒，是不允许。
+   */
+  function replaceEip(server: Server) {
+    if (server.eip?.old_kept) {
+      setConfirmBox({
+        title: '旧 IP 未释放',
+        message: `「${server.label}」还保留着旧 IP ${server.eip.old_ip || ''}，不能再次更换 IP。`,
+        hint: '请先在实例卡片上「回退」或「释放」旧 IP，再换新的 IP。',
+        notice: true,
+        run: async () => {},
+      })
+      return
+    }
+    setEipDialog({ server })
+  }
+
+  /** 回退旧 IP：把旧 IP 绑回去、新 IP 释放掉（只对「保留旧 IP」的换法有效） */
+  function rollbackEip(server: Server) {
+    // 三个 IP 弹窗互斥：先收起可能还开着的提示框，避免两层叠在一起
+    setConfirmBox(null)
+    setEipAction({ server, action: 'rollback' })
+  }
+
+  /** 释放保留着的旧 IP，结束这次更换 */
+  function releaseOldEip(server: Server) {
+    setConfirmBox(null)
+    setEipAction({ server, action: 'release' })
   }
 
   async function switchGroup(group: ShiftGroup) {
@@ -908,6 +943,9 @@ export default function App() {
             onAction={(server, action) => serverAction(server.id, action)}
             onBilling={serverBilling}
             onReorder={reorderServers}
+            onReplaceEip={replaceEip}
+            onRollbackEip={rollbackEip}
+            onReleaseOldEip={releaseOldEip}
             onAddToKeepalive={(server) => {
               if (keepaliveIds.has(server.id)) {
                 toast('这台已经在单机保活里了', 'info')
@@ -953,15 +991,10 @@ export default function App() {
             alignItems: 'center',
             gap: 10,
             fontSize: 12,
-            color: 'var(--muted)',
+            color: 'var(--muted-soft)',
           }}
         >
-          <button
-            className="btn ghost sm"
-            style={{ color: 'var(--ink)' }}
-            onClick={reconcile}
-            disabled={reconciling}
-          >
+          <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
             {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
           </button>
           {stale && (
@@ -1092,12 +1125,38 @@ export default function App() {
         />
       )}
 
+      {eipDialog && (
+        <EipDialog
+          server={eipDialog.server}
+          onClose={() => setEipDialog(null)}
+          onDone={(message) => {
+            setEipDialog(null)
+            void loadAll()
+            toast(message, 'success')
+          }}
+        />
+      )}
+
+      {eipAction && (
+        <EipActionDialog
+          server={eipAction.server}
+          action={eipAction.action}
+          onClose={() => setEipAction(null)}
+          onDone={(message) => {
+            setEipAction(null)
+            void loadAll()
+            toast(message, 'success')
+          }}
+        />
+      )}
+
       {confirmBox && (
         <ConfirmDialog
           title={confirmBox.title}
           message={confirmBox.message}
           hint={confirmBox.hint}
           confirmText={confirmBox.confirmText}
+          notice={confirmBox.notice}
           busy={confirmBusy}
           onCancel={() => setConfirmBox(null)}
           onConfirm={() => void runConfirm()}
