@@ -17,6 +17,7 @@
 :root {
   font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI',
     'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-variant-ligatures: none;
   color-scheme: light;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -24,8 +25,8 @@
 
   /* 表面 */
   --bg: #eceff3;
-  --bg-sheen-1: rgba(16, 122, 88, 0.13);
-  --bg-sheen-2: rgba(38, 99, 184, 0.1);
+  --bg-sheen-1: rgba(14, 128, 112, 0.085);
+  --bg-sheen-2: rgba(14, 128, 112, 0.028);
   --panel: rgba(255, 255, 255, 0.72);
   --panel-solid: #ffffff;
   --panel-soft: rgba(244, 246, 248, 0.9);
@@ -200,6 +201,14 @@ body {
   text-size-adjust: 100%;
 }
 
+/* 表单控件与按钮统一继承全局字体栈（避免 Chrome 给 <button>/<input> 套默认 Arial 导致同排字形/粗细不一） */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
 /* 触控目标去掉 300ms 双击缩放等待：点菜单立刻响应，不再有「按下去顿一下」 */
 button,
 a,
@@ -222,27 +231,40 @@ body {
   overflow-x: hidden;
 }
 
-/* 环境光：两团极淡的径向渐变，让纯色背景有纵深 */
+/* 环境光：浅色使用顶部居中单一超宽冷青绿柔光，消除左右撞色断层；深色保留双色微光 */
 body::before {
   content: '';
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 0;
+  background: radial-gradient(
+    135% 520px at 50% -14%,
+    var(--bg-sheen-1) 0%,
+    var(--bg-sheen-2) 48%,
+    transparent 76%
+  );
+}
+
+:root[data-theme='dark'] body::before {
   background:
     radial-gradient(900px 480px at 8% -6%, var(--bg-sheen-1), transparent 62%),
     radial-gradient(760px 420px at 96% 2%, var(--bg-sheen-2), transparent 58%);
 }
 
-/* 极细颗粒，避免大面积纯色出现色带 */
+/* 极细无色颗粒（仅深色下防色带；浅色保持纯透不泛黄） */
 body::after {
   content: '';
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 0;
-  opacity: 0.035;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+  opacity: 0;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+:root[data-theme='dark'] body::after {
+  opacity: 0.03;
 }
 
 #root {
@@ -544,7 +566,7 @@ label {
   border-radius: 8px;
   border: 1px solid var(--accent-ring);
   background: var(--accent-soft);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   font-weight: 600;
   color: var(--ink-soft);
@@ -771,6 +793,7 @@ label {
 .dns-name {
   font-size: 13px;
   font-weight: 600;
+  font-synthesis: weight;
   color: var(--ink);
   min-width: 0;
   max-width: 100%;
@@ -1049,7 +1072,7 @@ label {
   background: var(--fill-subtle);
   border: 1px solid var(--line);
   color: var(--ink-soft);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   white-space: nowrap;
   /* flex 子项默认 min-width: auto 不会缩，空间不够时整块被容器 overflow 硬切，
      连省略号都没有。允许收缩 + 省略号，至少能看出「这里被截了」 */
@@ -1450,7 +1473,7 @@ input[type='number']::-webkit-inner-spin-button {
    压暗一档，不和「已用 188.4 GB」抢注意力。 */
 .meter-probe {
   margin-left: 2px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-soft);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1527,7 +1550,7 @@ input[type='number']::-webkit-inner-spin-button {
   align-items: center;
   gap: 8px;
   margin: 0 0 2px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: var(--ink);
@@ -1946,7 +1969,7 @@ input[type='number']::-webkit-inner-spin-button {
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--panel-inset);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   color: var(--ink-soft);
   overflow: hidden;
@@ -2073,7 +2096,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 .cost-item b {
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
   white-space: nowrap;
@@ -2082,7 +2105,7 @@ input[type='number']::-webkit-inner-spin-button {
 /* 没查到数字时压暗，和「真的是 0 元」区分开 */
 .cost-item b.dim {
   color: var(--muted-soft);
-  font-weight: 500;
+  font-weight: 400;
 }
 
 /* 刷新按钮跟着内容居中（不再 margin-left:auto 顶到右边缘）。
@@ -2199,7 +2222,7 @@ input[type='number']::-webkit-inner-spin-button {
   background: var(--panel-inset);
   color: var(--ink-soft);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
   line-height: 1.35;
   white-space: nowrap;
@@ -2402,7 +2425,7 @@ input[type='number']::-webkit-inner-spin-button {
 .server-table-sub {
   display: block;
   margin-top: 2px;
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   color: var(--muted-soft);
   overflow: hidden;
@@ -2459,7 +2482,7 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .server-table-mono {
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 13px;
   color: var(--ink-soft);
   white-space: nowrap;
@@ -2978,6 +3001,7 @@ input[type='number']::-webkit-inner-spin-button {
   font-family: var(--mono);
   font-size: 13px;
   font-weight: 600;
+  font-synthesis: weight;
   letter-spacing: 0;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
@@ -3029,7 +3053,7 @@ input[type='number']::-webkit-inner-spin-button {
 .inst-table th {
   padding: 9px 12px;
   text-align: left;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: 0.03em;
   color: var(--muted);
@@ -3127,7 +3151,7 @@ input[type='number']::-webkit-inner-spin-button {
    标准胶囊（12px 字号 + 14px 内边距）量出来要 110px，差这一点就切掉尾号 */
 .inst-table .addr-chip {
   padding: 1px 6px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .inst-region {
@@ -3212,7 +3236,7 @@ input[type='number']::-webkit-inner-spin-button {
 .inst-cost em {
   margin-right: 4px;
   font-style: normal;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -3312,15 +3336,15 @@ input[type='number']::-webkit-inner-spin-button {
 
   .inst-table tbody tr {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
     grid-template-areas:
-      'status region'
-      'name   name'
-      'ident  ip'
-      'owner  cost'
-      'meter  meter';
+      'status region region'
+      'name   name   name'
+      'ident  ident  ip'
+      'owner  cost   cost'
+      'meter  meter  meter';
     align-items: center;
-    column-gap: 12px;
+    column-gap: 8px;
     row-gap: 6px;
     /* 拆掉外框后卡与卡之间直接面对页面背景，间距比原来（挤在大卡里）放松一点 */
     margin-bottom: 10px;
@@ -3378,7 +3402,7 @@ input[type='number']::-webkit-inner-spin-button {
     grid-area: ident;
     justify-self: start;
     max-width: 100%;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .inst-table td[data-label='IP'] .addr-chip {
@@ -3398,7 +3422,7 @@ input[type='number']::-webkit-inner-spin-button {
   }
 
   .inst-table .inst-owner {
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   /* 小卡里纵向紧张，胶囊缩一点 */
@@ -3407,7 +3431,7 @@ input[type='number']::-webkit-inner-spin-button {
     align-self: center;
     justify-self: end;
     padding: 0 6px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   /* 有「当班」的行才给别名右侧让位；没有的行别名照旧顶到卡片右边 */
@@ -3964,7 +3988,7 @@ input[type='number']::-webkit-inner-spin-button {
   background: var(--panel-inset);
   color: var(--ink-soft);
   font-size: 13px;
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   text-decoration: none;
   transition: border-color var(--t-base) var(--ease), color var(--t-base) var(--ease);
 }
@@ -3993,8 +4017,9 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .about-version-row b {
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-weight: 600;
+  font-synthesis: weight;
   color: var(--ink);
 }
 
@@ -4002,7 +4027,7 @@ input[type='number']::-webkit-inner-spin-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 13px;
 }
 
@@ -4785,7 +4810,7 @@ input[type='number']::-webkit-inner-spin-button {
      省下的宽度留给名称 */
   .server-card .head .badge,
   .slot-line .badge {
-    font-size: 11.5px;
+    font-size: 12px;
     padding: 2px 7px 2px 6px;
     gap: 4px;
   }
@@ -4883,7 +4908,7 @@ input[type='number']::-webkit-inner-spin-button {
   /* 再窄一档：归属标签的内边距和字号各收一点，省下的给域名，
      但组名本身仍然整句显示（只剩它能说明这台机器归谁） */
   .card-foot .owner-tag {
-    font-size: 11.5px;
+    font-size: 12px;
     padding: 4px 6px;
     gap: 3px;
   }
@@ -4916,8 +4941,12 @@ input[type='number']::-webkit-inner-spin-button {
   /* 单列后网格里最后一格的下边距被 .field:last-child 抹成 0，紧跟其后的下一格会直接
      贴上（下拉框底边和下一个标签零间距）。补回桌面的 15px；只作用于弹窗内的网格，
      设置页那几处 grid-2 的节奏不受影响。 */
-  .modal-body .grid-2 + .field {
+  .grid-2 + .field,
+  .grid-2 + .grid-2 {
     margin-top: 15px;
+  }
+  .grid-2 + .hint {
+    margin-top: 8px;
   }
   /* minmax(0, 1fr) 而不是 1fr：1fr 的下限是 min-content，卡片里只要有一句
      不能断行的长内容（长组名的归属胶囊、超长实例 ID），整列会被顶到比屏幕还宽，
@@ -5159,7 +5188,7 @@ input[type='number']::-webkit-inner-spin-button {
 @media (max-width: 400px) {
   .segmented button {
     padding: 5px 8px;
-    font-size: 11.5px;
+    font-size: 12px;
   }
 }
 
@@ -5183,7 +5212,7 @@ input[type='number']::-webkit-inner-spin-button {
   border: 0;
   background: transparent;
   color: var(--ink-soft);
-  font-size: 12.5px;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -5281,7 +5310,7 @@ input[type='number']::-webkit-inner-spin-button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-soft);
 }
 
@@ -5291,7 +5320,7 @@ input[type='number']::-webkit-inner-spin-button {
   border-radius: 6px;
   background: color-mix(in srgb, var(--ink) 6%, transparent);
   color: var(--ink-soft);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 11px;
   line-height: 1.6;
   /* 令牌很长，必须在任意位置断行才不会撑破对话框；但优先在空格处断，
@@ -5412,7 +5441,7 @@ input[type='number']::-webkit-inner-spin-button {
   min-width: 0;
   text-align: right;
   color: var(--ink-soft);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -5499,7 +5528,7 @@ input[type='number']::-webkit-inner-spin-button {
 }
 .eip-log-time {
   flex: 0 0 auto;
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--mono);
   color: var(--muted-soft);
 }
 

@@ -332,6 +332,7 @@ export type Settings = {
   admin_username: string
   theme: ThemeMode
   skin: SkinMode
+  privacy_mask?: boolean
   timezone: string
   /** 面板对外的根地址，给流量探针拼一键命令用；留空按当前访问地址自动判断 */
   public_url: string
@@ -351,6 +352,10 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_login?: boolean
+  totp_enabled?: boolean
+  totp_recovery_remaining?: number
+  last_login_ip?: string
   ddns: {
     enabled: boolean
     provider: string
