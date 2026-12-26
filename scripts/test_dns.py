@@ -157,6 +157,17 @@ class Registry(Base):
         self.assertEqual([row["record"] for row in repo.list_dns_records()],
                          ["a.example.com", "b.example.com"])
 
+    def test_legacy_records_are_restored_to_visible(self):
+        """老库升级时被标成 legacy 的 CF 记录，在启动同步时升回 manual、照常出现在列表。"""
+        repo.set_settings({"ddns_records": '["a.example.com"]'})
+        # 模拟老库升级：记录已在表里，但 source 被旧迁移逻辑标成了 legacy
+        db.execute("INSERT INTO dns_records(record, source) VALUES('a.example.com', 'legacy')")
+        dns.sync_registry(self.config())
+        self.assertEqual(repo.get_dns_record("a.example.com")["source"], "manual")
+        # 列表（snapshot）里也看得到
+        names = [item["record"] for item in dns.snapshot(self.config())["records"]]
+        self.assertIn("a.example.com", names)
+
     def test_removed_record_is_dropped_with_its_binding(self):
         repo.set_settings({"ddns_records": '["a.example.com","b.example.com"]'})
         dns.sync_registry(self.config())
@@ -228,12 +239,35 @@ class Registry(Base):
             with self.assertRaises(ValueError):
                 dns.add_record(bad, self.config())
 
+    def test_manual_delete_cloud_failure_keeps_ledger_row(self):
+        """云端删除失败时不能把本地记录先删掉，否则云端记录变成孤儿、用户也没法重试。"""
+        repo.set_settings({"ddns_records": '["a.example.com"]'})
+        dns.sync_registry(self.config())
+        repo.set_dns_state("a.example.com", "1.1.1.1", ddns.STATUS_SYNCED)
+        repo.set_dns_cloud("a.example.com", zone_id="z1", record_id="r1")
+        orig = ddns.delete_record
+
+        def fail(*_args, **_kwargs):
+            raise ValueError("删除云端 A 记录失败")
+
+        ddns.delete_record = fail
+        try:
+            with self.assertRaises(ValueError):
+                dns.remove_record("a.example.com", self.config())
+        finally:
+            ddns.delete_record = orig
+        self.assertIsNotNone(repo.get_dns_record("a.example.com"))
+        self.assertIn("a.example.com", ddns.records(self.config()))
+
 
 class Binding(Base):
     def setUp(self) -> None:
         super().setUp()
         repo.set_settings({"ddns_records": '["a.example.com","b.example.com"]'})
         dns.sync_registry(self.config())
+        # 用例直接模拟面板里添加过的记录（旧配置带进来的 legacy 行不在列表显示）
+        repo.ensure_dns_record("a.example.com")
+        repo.ensure_dns_record("b.example.com")
 
     def test_unbound_record_never_syncs(self):
         """以前这里会拿第一条记录兜底，于是两台机器抢同一个域名。"""
@@ -395,6 +429,7 @@ class Sync(Base):
         super().setUp()
         repo.set_settings({"ddns_records": '["a.example.com"]'})
         dns.sync_registry(self.config())
+        repo.ensure_dns_record("a.example.com")
 
     def test_reconcile_syncs_once_then_stays_quiet(self):
         server_id = self.add_server("香港-主力", ip="47.243.10.10")
@@ -552,6 +587,7 @@ class Regression(Base):
         super().setUp()
         repo.set_settings({"ddns_records": '["a.example.com"]', "ddns_record": "a.example.com"})
         dns.sync_registry(self.config())
+        repo.ensure_dns_record("a.example.com")
 
     def test_failed_sync_is_reported_as_error_state(self):
         """同步失败要显示「失败」，不能因为 IP 对不上就降级成「待同步」。

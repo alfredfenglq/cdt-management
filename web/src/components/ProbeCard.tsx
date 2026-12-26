@@ -1,22 +1,16 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Check, ChevronDown, Copy, LoaderCircle, Radar, TriangleAlert } from 'lucide-react'
 import { api, del, post } from '../api'
 import type { NetMode, Server } from '../types'
 import { monthDayTimeText } from '../time'
-import { Segmented, gb } from './ui'
-
-/** 公网计费口径：探针按它决定「出方向」还是「出入取大」。 */
-const NET_MODE_OPTIONS: { value: NetMode; label: string }[] = [
-  { value: 'eip', label: '弹性公网 IP' },
-  { value: 'shared_bw', label: '共享带宽' },
-]
+import { gb } from './ui'
 
 /* 四个状态统一用「启用」这一条轴：胶囊只回答「探针在用没」，
    上报不正常时补一个短后缀，不再混用「已生效 / 未启用」两套说法。
    按钮也是同一条轴（生成令牌 → 已启用，停用探针 → 未启用）。 */
 const STATE_TEXT: Record<string, string> = {
   disabled: '未启用',
-  pending: '已启用 · 待上报',
+  pending: '已启用 · 等待上报',
   stale: '已启用 · 上报超时',
   active: '已启用',
 }
@@ -41,8 +35,7 @@ export default function ProbeCard({
   server: Server
   onChanged?: () => void
 }) {
-  // 默认展开跟随「是否已启用」：已启用（含待上报 / 上报超时）展开，未启用收起。
-  // 用户点过之后以点击为准，status 变化不再把它翻回去。
+  // 默认始终收起（即使探针已启用），需要时手动点开；点过之后以点击为准。
   const [openPref, setOpenPref] = useState<boolean | null>(null)
   // 生成/停用之后列表还没重新拉回来，先用本地标记把状态翻过去，
   // 否则按钮点完界面毫无反应，用户会以为没生效。
@@ -51,6 +44,7 @@ export default function ProbeCard({
   // 对话框里同时只会有一个探针卡片，但 aria-controls 的 id 仍然按实例生成，
   // 免得将来把它挪到列表行里出现重复 id。
   const bodyId = useId()
+  const foldRef = useRef<HTMLDivElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // 安装命令和卸载命令都常显：重装系统、换机器之后要能再复制一次，
@@ -63,7 +57,29 @@ export default function ProbeCard({
   const remoteState = probe?.state ?? 'disabled'
   const state = enabled && remoteState === 'disabled' ? 'pending' : remoteState
   const netMode: NetMode = localMode ?? probe?.net_mode ?? 'eip'
-  const expanded = openPref ?? enabled
+  const expanded = openPref ?? false
+
+  useEffect(() => {
+    if (!expanded) return
+    const el = foldRef.current
+    if (!el) return
+    const id = window.requestAnimationFrame(() => {
+      const scroller = el.closest('.modal-body') as HTMLElement | null
+      if (scroller) {
+        const sRect = scroller.getBoundingClientRect()
+        const eRect = el.getBoundingClientRect()
+        const relTop = eRect.top - sRect.top + scroller.scrollTop
+        const targetTop =
+          eRect.height + 16 < scroller.clientHeight
+            ? Math.max(0, relTop + eRect.height - scroller.clientHeight + 16)
+            : Math.max(0, relTop - 8)
+        scroller.scrollTo({ top: targetTop, behavior: 'smooth' })
+      } else {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    })
+    return () => window.cancelAnimationFrame(id)
+  }, [expanded, commands.install])
 
   useEffect(() => {
     if (!expanded || !enabled) return
@@ -104,12 +120,16 @@ export default function ProbeCard({
 
   function generate() {
     void run(async () => {
-      const data = await post<{ token: string; command: string; uninstall_command: string }>(
-        `/api/v1/servers/${server.id}/probe-token`,
-      )
+      const data = await post<{
+        token: string
+        command: string
+        uninstall_command: string
+        net_mode?: NetMode
+      }>(`/api/v1/servers/${server.id}/probe-token`)
       setCommands({ install: data.command, uninstall: data.uninstall_command || '' })
       setCopied('')
       setLocalEnabled(true)
+      if (data.net_mode) setLocalMode(data.net_mode)
       onChanged?.()
     })
   }
@@ -121,23 +141,6 @@ export default function ProbeCard({
       setLocalEnabled(false)
       onChanged?.()
     })
-  }
-
-  function changeMode(next: NetMode) {
-    // 切口径只是改服务端一个字段，不涉及令牌和命令，所以不进 run()：
-    // 进了 busy 会让下面两个按钮 disabled 一下，看着像整块重载（闪一下）。
-    // 先乐观更新，失败再回滚到服务端的值。
-    setLocalMode(next)
-    setError('')
-    void (async () => {
-      try {
-        await post(`/api/v1/servers/${server.id}/net-mode`, { net_mode: next })
-        onChanged?.()
-      } catch (err) {
-        setLocalMode(null)
-        setError(err instanceof Error ? err.message : '保存计费口径失败')
-      }
-    })()
   }
 
   async function copy(text: string, which: 'install' | 'uninstall') {
@@ -169,13 +172,13 @@ export default function ProbeCard({
   }
 
   return (
-    <div className={`probe-fold${expanded ? ' is-open' : ''}`}>
+    <div ref={foldRef} className={`probe-fold${expanded ? ' is-open' : ''}`}>
       <button
         type="button"
         className="probe-fold-head"
         aria-expanded={expanded}
         aria-controls={bodyId}
-        onClick={() => setOpenPref((prev) => !(prev ?? enabled))}
+        onClick={() => setOpenPref((prev) => !(prev ?? false))}
       >
         <Radar size={13} aria-hidden />
         {/* 「（可选）」单独一层：手机端藏起来，省略号才不至于卡在括号上 */}
@@ -206,16 +209,14 @@ export default function ProbeCard({
           )}
 
           <div className="field">
-            <label>公网计费口径</label>
-            <Segmented
-              value={netMode}
-              options={NET_MODE_OPTIONS}
-              onChange={(next) => {
-                if (next !== netMode) changeMode(next)
-              }}
-            />
+            <label>
+              公网计费口径：
+              <span style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                {netMode === 'shared_bw' ? '共享带宽（出入取大）' : '弹性公网 IP（仅计出方向）'}
+              </span>
+            </label>
             <div className="hint">
-              {'弹性公网 IP 只计出方向；共享带宽取出入较大者。请按实例后台设置选择口径。'}
+              {'自动识别并随心跳每 5 分钟核对：弹性公网 IP 仅计出方向，加入共享带宽包自动切为出入较大者，无需手动切换或重装脚本。'}
             </div>
           </div>
 

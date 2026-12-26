@@ -6,7 +6,8 @@
 谁最后跑完谁说了算 —— 这就是瞎绑。现在没绑的记录一律不动，界面上也明说「未绑定」。
 
 三层分工：
-  ddns.py   只跟 Cloudflare 说话（查 Zone、找 Record ID、PUT A 记录）
+  ddns.py   多服务商驱动（Cloudflare / 阿里云 DNS / DNSPod / Webhook），
+            按记录的 provider 分发：查记录 ID、同步 A 记录、读/移动 IP
   dns.py    管绑定关系、谁该指向哪个 IP、什么时候需要更新（本文件）
   shift.py  换班/保活跑到该同步的时机时调 sync_record()，拿回状态塞进通知
 """
@@ -89,6 +90,8 @@ def sync_registry(config: dict[str, str]) -> None:
     names = ddns.records(config)
     keep = set(names)
     for name in names:
+        # 设置里的记录名一律登记为可见记录（manual）。旧库升级时被标成 legacy 的行，
+        # 在这里由 ensure 的 ON CONFLICT 升回 manual，保证老用户的 CF 记录不丢。
         repo.ensure_dns_record(name)
     for row in repo.list_dns_records():
         if row["record"] not in keep:
@@ -126,7 +129,13 @@ def _editable_records(config: dict[str, str]) -> list[str]:
     return ddns.records(config)
 
 
-def add_record(name: str, config: dict[str, str]) -> str:
+def provider_of(row: dict[str, Any] | None, config: dict[str, str]) -> str:
+    """这条记录该用哪家 DNS 服务商：记录上没写就回落默认服务商（兼容老数据）。"""
+    raw = (row or {}).get("provider") or ""
+    return ddns.resolve_provider(config, str(raw))
+
+
+def add_record(name: str, config: dict[str, str], provider: str | None = None) -> str:
     name = normalize(name)
     if not name:
         raise ValueError("域名不能为空")
@@ -134,6 +143,11 @@ def add_record(name: str, config: dict[str, str]) -> str:
         raise ValueError("域名不能带空格")
     if "." not in name:
         raise ValueError("域名至少要有一层，形如 cdt.example.com")
+    prov = ""
+    if provider is not None and str(provider).strip():
+        prov = ddns.normalize_provider(provider)
+        if not prov:
+            raise ValueError("不支持的服务商")
 
     names = _editable_records(config)
     if name.lower() not in {item.lower() for item in names}:
@@ -145,13 +159,60 @@ def add_record(name: str, config: dict[str, str]) -> str:
             "ddns_record": names[0] if names else "",
         }
     )
-    repo.ensure_dns_record(name)
+    repo.ensure_dns_record(name, prov)
     return name
 
 
-def remove_record(name: str, config: dict[str, str]) -> None:
+def set_provider(record: str, provider: str) -> None:
+    """切换某条记录的服务商（空串 = 回落默认服务商）。服务商真变了会清掉旧家的云端标识与缓存状态。"""
+    record = normalize(record)
+    row = repo.get_dns_record(record)
+    if row is None:
+        raise ValueError(f"{record} 不在记录名列表里")
+    text = str(provider or "").strip()
+    if text:
+        norm = ddns.normalize_provider(text)
+        if not norm:
+            raise ValueError("不支持的服务商")
+    else:
+        norm = ""
+    config = repo.get_settings()
+    old_effective = provider_of(row, config)
+    new_effective = ddns.resolve_provider(config, norm)
+    changed = old_effective != new_effective
+    repo.set_dns_provider(record, norm, reset_cloud=changed)
+    if changed:
+        repo.clear_flag(f"dns_retry:{record}")
+        repo.clear_flags_like(f"dns_fail:{record}:")
+
+
+def remove_record(name: str, config: dict[str, str], *, local_only: bool = False) -> dict[str, Any]:
+    """面板里手动删除一条记录：默认同时删除云端 A 记录，并从账本里移除。
+
+    先校验本地配置可读（读不懂就拒绝，云端/绑定都不动）；再删云端 A 记录，
+    删失败会抛 ValueError 且保留本地记录，用户可以修好密钥/权限后重试，或显式传
+    local_only=True 仅从面板移除。从没同步过且没有云端记录 ID 的本地登记直接移除。
+    """
     name = normalize(name)
     names = [item for item in _editable_records(config) if item.lower() != name.lower()]
+    row = repo.get_dns_record(name) or {}
+    note = ""
+    has_cloud = bool(row.get("last_ip") or row.get("cloud_record_id") or row.get("zone_id"))
+    if local_only:
+        note = "仅移除本地记录（未操作云端）"
+    elif has_cloud:
+        provider = provider_of(row, config)
+        if provider == "webhook":
+            note = "Webhook 无删除接口，仅移除本地记录"
+        else:
+            result = ddns.delete_record(
+                name,
+                config,
+                provider=provider,
+                zone_id=str(row.get("zone_id") or ""),
+                record_id=str(row.get("cloud_record_id") or ""),
+            )
+            note = result.detail or result.status
     repo.set_settings(
         {
             "ddns_records": json.dumps(names, ensure_ascii=False),
@@ -159,6 +220,7 @@ def remove_record(name: str, config: dict[str, str]) -> None:
         }
     )
     repo.delete_dns_record(name)
+    return {"record": name, "note": note}
 
 
 # --------------------------------------------------------------------------
@@ -339,7 +401,28 @@ def sync_record(
         "ddns_last_ip": row.get("last_ip") or "",
         "ddns_last_status": row.get("last_status") or "",
     }
-    result = ddns.sync(ip, scoped, force=force, record=record, verify=verify)
+    extra: dict[str, Any] = {}
+    # 记录显式写了服务商才往传：为空时交给 ddns 按默认服务商解析，
+    # 这样老数据（provider=''）走的路径与旧版本完全一致。
+    row_provider = str(row.get("provider") or "").strip()
+    if row_provider:
+        extra["provider"] = row_provider
+    result = ddns.sync(ip, scoped, force=force, record=record, verify=verify, **extra)
+    # 账本回填：云端 Zone / 记录 ID、来源（手动添加 → 面板自动新建 / 云端已有）与结果说明
+    ok = result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED) and not is_failure(result.status)
+    new_source: str | None = None
+    if ok and str(row.get("source") or "manual") in ("manual", ""):
+        if result.created:
+            new_source = "auto"
+        elif result.record_id:
+            new_source = "existing"
+    repo.set_dns_cloud(
+        record,
+        zone_id=result.zone_id or None,
+        record_id=result.record_id or None,
+        source=new_source,
+        detail=result.detail,
+    )
     if result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
         # IP 和状态都没变就别写库。last_at 的语义是「上次真正同步的时间」，
         # 不是「上次检查的时间」：换班引擎每轮结算都会来问一次（IP 未变时
@@ -474,7 +557,7 @@ def no_sync_report(config: dict[str, str]) -> DDNSReport:
     不碰记录状态、不打接口 —— DDNS 关着时更不能走 sync_record，它会顺手把
     记录的 last_status 刷成「未启用」，DNS 页开始报假状态。
     """
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return DDNSReport(
             ddns.STATUS_DISABLED, STATUS_DISABLED_BRIEF, ddns.STATUS_DISABLED, []
         )
@@ -552,7 +635,7 @@ def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any
 
     稳定的机器这里一次网络请求都不会发，所以放在每分钟的对账里也不心疼。
     """
-    if config.get("ddns_enabled") != "1":
+    if config.get("ddns_enabled", "1") != "1":
         return []
 
     from . import eip  # 延迟导入：eip 反过来要用本模块
@@ -663,7 +746,7 @@ def bind(record: str, kind: str, target_id: int, config: dict[str, str] | None =
     # 绑完立刻同步一次：用户刚把域名指到这台机器/这个换班组，不该等到下一轮
     # 巡检（最长一分钟）才生效。目标没在跑就只写状态，不硬塞 IP。
     synced: ddns.DDNSResult | None = None
-    if config is not None and config.get("ddns_enabled") == "1":
+    if config is not None and config.get("ddns_enabled", "1") == "1":
         synced = sync_record(record, config)
         result["sync"] = {"status": synced.status, "detail": synced.detail, "ip": synced.ip}
 
@@ -698,25 +781,35 @@ def snapshot(config: dict[str, str], now_ts: float | None = None) -> dict[str, A
 
     records = []
     for row in repo.list_dns_records():
+        # 显示所有记录：面板里新建/绑定的（manual / auto / existing）以及升级带上来的旧 CF 记录。
+        # legacy 只可能是历史遗留的脏数据（升级后没来得及被 sync_registry 升回 manual），
+        # 后台同步照旧，列表里也一并显示，别把老用户的记录藏起来。
         record = str(row["record"])
         target = target_info(row.get("target_kind") or "", int(row.get("target_id") or 0), servers, now_ts)
         records.append(
             {
                 "record": record,
+                "provider": provider_of(row, config),
                 "target": target,
                 "last_ip": row.get("last_ip") or "",
                 "last_status": row.get("last_status") or "",
                 "last_at": int(row.get("last_at") or 0),
                 "desired_ip": desired_ip(target),
                 "state": state_of(row, target),
+                # 账本信息：所有面板经手的记录都在列表里，带来源与云端标识
+                "source": str(row.get("source") or "manual"),
+                "created_at": int(row.get("created_at") or 0),
+                "zone_id": str(row.get("zone_id") or ""),
+                "cloud_record_id": str(row.get("cloud_record_id") or ""),
+                "last_detail": str(row.get("last_detail") or ""),
             }
         )
 
     return {
-        "enabled": config.get("ddns_enabled") == "1",
-        "provider": config.get("ddns_provider") or "cloudflare",
-        "configured": bool(config.get("ddns_cf_token"))
-        or bool(config.get("ddns_cf_email") and config.get("ddns_cf_key")),
+        "enabled": config.get("ddns_enabled", "1") == "1",
+        "provider": ddns.default_provider(config),
+        "configured": bool(ddns.configured_providers(config)),
+        "configured_providers": ddns.configured_providers(config),
         "ttl": config.get("ddns_ttl") or "60",
         "proxied": config.get("ddns_proxied") == "1",
         "records": records,

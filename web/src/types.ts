@@ -30,6 +30,14 @@ export type Billing = {
   stale: boolean
   updated_at: number
   error: string
+  /** 费用分析按当前托管配置预测的本月费用；没有账单样本时缺省 */
+  projected_cost?: number | null
+  /** 预测值币种（缺省沿用 billing.currency） */
+  projected_currency?: string
+  /** 预计实付（国际站账号整月预测 < $0.50 免单时为 0；其余等于 projected_cost） */
+  projected_payable?: number | null
+  /** 免单门槛（国际站 0.5，国内 null） */
+  waiver_threshold?: number | null
 }
 
 /** DNS 绑定的目标：一台服务器（含单机保活）、一个换班组或一个均衡组 */
@@ -44,9 +52,34 @@ export type DnsTarget = {
   duty?: string
 }
 
+/** DNS 服务商标识：与后端 app/ddns.py 的 PROVIDERS 一致 */
+export type DnsProviderId = 'cloudflare' | 'aliyun' | 'dnspod' | 'webhook'
+
+/** 设置接口回显的单家服务商配置（密钥类只回显是否已配置） */
+export type DnsProviderConfig = {
+  configured: boolean
+  ttl?: string
+  auth_mode?: string
+  token_configured?: boolean
+  email?: string
+  key_configured?: boolean
+  zone_id?: string
+  proxied?: boolean
+  access_key_id?: string
+  secret_configured?: boolean
+  secret_id?: string
+  secret_key_configured?: boolean
+  url?: string
+  method?: string
+  headers_configured?: boolean
+  body?: string
+}
+
 /** 一条域名记录 + 它绑给了谁 + 上次同步结果 */
 export type DnsRecord = {
   record: string
+  /** 这条记录使用的服务商（后端已把空值回落为默认服务商） */
+  provider: string
   target: DnsTarget | null
   last_ip: string
   last_status: string
@@ -54,12 +87,22 @@ export type DnsRecord = {
   /** 目标现在在跑的话，应该解析到的 IP；没跑就是空串 */
   desired_ip: string
   state: 'unbound' | 'idle' | 'pending' | 'synced' | 'error'
+  /** 账本：记录来源（手动添加 / 面板自动新建 / 云端已有） */
+  source: 'manual' | 'auto' | 'existing'
+  created_at: number
+  /** 云端 Zone / 记录 ID（面板自动新建或云端已有后回填） */
+  zone_id: string
+  cloud_record_id: string
+  /** 最近一次同步的结果说明（失败原因等） */
+  last_detail: string
 }
 
 export type DnsState = {
   enabled: boolean
   provider: string
   configured: boolean
+  /** 已配置密钥的服务商列表 */
+  configured_providers?: string[]
   ttl: string
   proxied: boolean
   records: DnsRecord[]
@@ -90,12 +133,22 @@ export type Server = {
     probe_gb: number | null
     last_at: number
   }
+  /** 反向三网探活状态摘要（复用 vnstat 探针心跳） */
+  net_probe?: NetProbeServerSummary
   instance_status: string
   /** 实例设置里选的停机模式：StopCharging 节省停机 / Stop 普通停机 */
   stop_mode: StopMode
   /** 阿里云返回的真实停机模式（选了节省停机但规格不支持时会是 KeepCharging） */
   stopped_mode: string
   public_ip: string
+  /** ECS 实例硬件规格（DescribeInstances / DescribeDisks 缓存） */
+  cpu_cores?: number
+  memory_mb?: number
+  disk_gb?: number
+  /** 公网带宽峰值（Mbps）及走线方式（shared_bw 共享带宽 / eip 弹性 IP / public_ip 固定公网） */
+  bandwidth_mbps?: number
+  bandwidth_type?: '' | 'shared_bw' | 'eip' | 'public_ip'
+  bandwidth_package_id?: string
   traffic_checked_at: number
   status_checked_at: number
   secret_configured: boolean
@@ -313,6 +366,7 @@ export type Overview = {
   balances: BalanceGroup[]
   dns: DnsState
   notifications: {
+    enabled?: boolean
     channels: string[]
     telegram: boolean
     email: boolean
@@ -325,13 +379,9 @@ export type Overview = {
 /** 外观：存在后端，light / dark 固定，system 才跟随客户端系统主题 */
 export type ThemeMode = 'light' | 'dark' | 'system'
 
-/** 皮肤：classic 绿色沉浸 / glass 蓝色玻璃，整份前端 bundle 切换 */
-export type SkinMode = 'classic' | 'glass'
-
 export type Settings = {
   admin_username: string
   theme: ThemeMode
-  skin: SkinMode
   privacy_mask?: boolean
   timezone: string
   /** 面板对外的根地址，给流量探针拼一键命令用；留空按当前访问地址自动判断 */
@@ -343,6 +393,7 @@ export type Settings = {
   billing_interval: string
   daily_report_enabled: boolean
   daily_report_time: string
+  notify_enabled?: boolean
   notify_on_shift: boolean
   notify_on_balance: boolean
   notify_on_balance_error: boolean
@@ -359,6 +410,7 @@ export type Settings = {
   ddns: {
     enabled: boolean
     provider: string
+    providers?: Partial<Record<DnsProviderId, DnsProviderConfig>>
     cf_auth_mode: string
     cf_token_configured: boolean
     cf_email: string
@@ -449,3 +501,412 @@ export function emptyServer(): Server {
     },
   }
 }
+
+/** 费用分析：单个实例的小时成本画像（读本地日账单缓存，不在请求里打 BSS） */
+export type CostItem = {
+  server_id: number
+  /** 所属账号指纹（目标上限按账号保存） */
+  account_key: string
+  label: string
+  instance_id: string
+  region_id: string
+  site: SiteType
+  currency: string
+  secret_configured: boolean
+  /** 本月已出账（折后应付，不含抹零行） */
+  month_to_date: number | null
+  /** 上次费用分析时刻的已出基准（用于与剩余小时数严格对齐，避免 10 分钟轮询引起预测漂移） */
+  analysis_month_to_date?: number | null
+  /** 预测月账单 = 分析基准已出 + 剩余开机小时 × 开机单价 + 剩余停机小时 × 停机单价（按当前托管配置现算） */
+  projected_month: number | null
+  /** 官网实时已出已高于上次分析预测、由实时已出托底时为 true */
+  projected_floored_by_live?: boolean
+  compute_month_to_date: number | null
+  fixed_month_to_date: number | null
+  /** 正常开机小时费：只取开机日（计算小时 > 0）的计算项实付 ÷ 计费小时，近 N 天加权均值 */
+  open_hourly: number | null
+  /** 开机日每日单价 P90（仅在计算建议内部留余量，界面不展示） */
+  open_hourly_p90: number | null
+  /** 停机小时费：只取停机日（计算小时 = 0）的实际总费用 ÷ 24；无停机样本时按非计算项推算 */
+  idle_hourly: number | null
+  idle_hourly_p90: number | null
+  avg_daily_hours: number | null
+  /** 每天固定扣费项（近 N 天账单里实际出现的非计算项日均，如 系统盘） */
+  fixed_items: { name: string; daily: number }[]
+  days_observed: number
+  /** 参考窗口天数（近 N 天里实际有账单的天数，新账号可能少于 N 天） */
+  price_days_used: number
+  /** 近 N 天缺少开机日或停机日样本、回退到完整已拉取账单时置 true */
+  price_fallback: boolean
+  /** 近 N 天里参与开机单价 / 停机单价计算的真实开机日、停机日天数 */
+  open_days_used: number
+  idle_days_used: number
+  last_day: string
+  source: 'measured' | 'none'
+  /** 到月底的剩余小时：按当前托管配置推算（显示口径：开机 / 停机） */
+  remaining_open_hours: number | null
+  remaining_idle_hours: number | null
+  /** 当天账本截至时刻（小时，0–24；今日账单未出时为当前时刻） */
+  ledger_cutoff_hours: number | null
+  /** 今日账单是否已出（false = 今日尚无账本，剩余从当前时刻起算） */
+  today_billed: boolean
+  /** 今日已出账计算小时（仅出计算项、固定项未出账时用于防重复） */
+  today_compute_hours?: number
+  /** 本月晚于最近账单日、早于今天的整天缺失数（>0 提示需重新分析补拉） */
+  unbilled_gap_days?: number
+  /** 今日账本边界状态 */
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
+  remaining_days: number
+  /** 当前托管方式：单机保活 / 联合换班组 / 均衡组 / 未托管（24h） */
+  hosting_mode: 'shift' | 'balance' | 'keepalive' | 'none'
+  hosting_window_hours: number
+  /** 实例设置里的停机模式 */
+  stop_mode: 'StopCharging' | 'Stop'
+  /** 阿里云上次返回的实际停机模式 */
+  stopped_mode: string
+  /** 设置节省停机但实际退化为普通停机 */
+  stop_degraded: boolean
+  /** 生效目标上限：实例目标优先，其次站点级全局参数；都为空 = 不限制（null） */
+  target_line: number | null
+  /** 生效目标来源：instance = 实例目标；global = 跟随站点全局（账号级预算）；none = 未设 */
+  target_source: 'instance' | 'global' | 'waiver' | 'none'
+  /** 实例级目标上限（费用分析表格里单独设置的，未设为 null = 跟随全局） */
+  instance_target: number | null
+  /** 站点级全局参数目标上限（未设为 null） */
+  global_target: number | null
+  /** 跟随全局目标时用于对比的账号合计预测（跟随全局的成员 + 账号其他费用）；否则为 null */
+  global_pool_projected: number | null
+  /** 是否超目标上限：实例目标按本实例预测对比，全局目标按账号合计预测对比；无数据/未设 = null */
+  over_target: boolean | null
+  /** 所属账号的预测月账单 */
+  account_projected_month: number | null
+  /** 所属账号的本月已出（对齐阿里云官网月账单汇总） */
+  account_month_to_date?: number | null
+  /** 同账号下纳管实例数量（1 = 单实例账号，已出/预测直接对齐官网月账单汇总） */
+  account_instance_count?: number
+  /** 纯 ECS 实例自身的已出与预测（用于单实例账号分解展示其他项费用） */
+  instance_month_to_date?: number | null
+  instance_projected_month?: number | null
+  /** 单实例账号下官网月账单汇总高出纯 ECS 的其他已出费用（如历史 EIP 保有费） */
+  account_other_mtd?: number | null
+  /** 预计实付（所属国际站账号整月预测 < $0.50 免单时为 0；其余等于 projected_month） */
+  projected_payable: number | null
+  /** 所属账号的免单门槛（国际站 0.5，国内 null） */
+  waiver_threshold: number | null
+}
+
+export type CostAccount = {
+  key: string
+  site: SiteType
+  currency: string
+  /** 账号级月费目标线：站点级自定义值，留空为 null（不限制） */
+  target_line: number | null
+  instance_count: number
+  month_to_date: number | null
+  projected_month: number | null
+  waiver_threshold?: number | null
+  projected_payable?: number | null
+  /** 跟随全局目标的成员 + 账号其他费用 的合计预测（全局目标按账号级判定） */
+  global_pool_projected: number | null
+  days_observed: number
+  last_day: string
+  today_billed?: boolean
+  unbilled_gap_days?: number
+  updated_at: number
+  error: string
+  error_at: number
+}
+
+export type CostDailyCurvePoint = {
+  day: number
+  date: string
+  is_forecast: boolean
+  by_currency: Record<string, number>
+}
+
+export type CostSnapshot = {
+  now_ts: number
+  today: string
+  cycle: string
+  month_days: number
+  today_day?: number
+  target_line: number | null
+  /** 最近一次成功拉取账单的时间（所有账号里最新的 fetched_at；0 = 从未分析） */
+  last_refresh_at: number
+  billing_enabled: boolean
+  /** 全局参数：目标上限（null = 留空不限制）、每日重新分析时刻、单价参考天数 */
+  params: {
+    target_intl: number | null
+    target_cn: number | null
+    balance_alert_intl?: number | null
+    balance_alert_cn?: number | null
+    refresh_time: string
+    price_days: number
+  }
+  targets: Record<string, number>
+  items: CostItem[]
+  accounts: CostAccount[]
+  daily_curve?: CostDailyCurvePoint[]
+  fx_rate?: {
+    usd_cny: number
+    updated_at: number
+    source: string
+  }
+  has_data: boolean
+  refresh?: { accounts: number; fetched_days: number; errors: string[] }
+}
+
+export type TrafficSummary = {
+  range: '24h' | '7d' | 'month'
+  mode?: 'cumulative' | 'delta'
+  has_history?: boolean
+  period_total_gb?: number
+  labels: string[]
+  series: {
+    server_id: number
+    label: string
+    used_gb: number
+    values: number[]
+  }[]
+}
+
+export type CostCurvePoint = {
+  /** 1-based day of month */
+  day: number
+  date: string
+  value: number
+}
+
+export type CostCurve = {
+  server_id: number
+  label: string
+  instance_id: string
+  site: SiteType
+  currency: string
+  today: string
+  today_day: number
+  month_days: number
+  month_to_date: number
+  projected_month: number
+  account_scope?: boolean
+  instance_month_to_date?: number
+  account_other_mtd?: number
+  ledger_cutoff_hours: number
+  today_billed: boolean
+  today_compute_hours?: number
+  unbilled_gap_days?: number
+  ledger_status?: 'no_data' | 'stale_gap' | 'today_partial' | 'today_complete' | 'today_unbilled'
+  remaining_open_hours: number | null
+  remaining_idle_hours: number | null
+  target_line: number | null
+  target_source: 'instance' | 'global' | 'none'
+  open_hourly: number | null
+  idle_hourly: number | null
+  price_days?: number
+  /** 已出累计（1 号 → 今天，实线） */
+  actual: CostCurvePoint[]
+  /** 未出预测累计（今天 → 月末，虚线） */
+  forecast: CostCurvePoint[]
+}
+
+export type CostAuditKind =
+  | 'idle_eip'
+  | 'unattached_disk'
+  | 'orphan_snapshot'
+  | 'keep_charging'
+  | 'oss_billing'
+  | 'billed_orphan'
+
+export type CostAuditItem = {
+  id: string
+  kind: CostAuditKind
+  account_key: string
+  account_label: string
+  site: SiteType
+  currency: string
+  region_id: string
+  resource_id: string
+  title: string
+  subtitle: string
+  detail: string
+  monthly_loss: number
+  cost_source: 'bill' | 'estimate' | 'free_hint' | 'none'
+  free_tier?: boolean
+  mtd: number
+  action: '' | 'release_eip' | 'delete_disk' | 'delete_snapshot' | 'switch_stop_charging'
+  action_label: string
+  protected: boolean
+  require_confirm_id: boolean
+  meta?: Record<string, unknown>
+}
+
+export type CostAuditWarning = {
+  account_key: string
+  account_label: string
+  region_id: string
+  scope: string
+  message: string
+}
+
+export type CostAuditResult = {
+  scanned_at: number
+  accounts_scanned: number
+  regions_scanned: number
+  total_count: number
+  paid_count: number
+  free_count: number
+  totals_by_currency: Record<string, number>
+  items: CostAuditItem[]
+  warnings: CostAuditWarning[]
+}
+
+export type NetProbeTarget = {
+  id: string
+  label: string
+  host: string
+  port: number
+}
+
+export type NetProbeResult = NetProbeTarget & {
+  ok: boolean
+  rtt_ms: number | null
+}
+
+export type NetProbeAction = 'alert' | 'failover' | 'replace_eip'
+
+export type NetProbeState =
+  | 'disabled'
+  | 'no_probe'
+  | 'upgrade_needed'
+  | 'pending'
+  | 'stale'
+  | 'idle'
+  | 'ok'
+  | 'degraded'
+  | 'suspected'
+  | 'blocked'
+  | 'local_down'
+
+export type NetProbeServerSummary = {
+  enabled: boolean
+  server_enabled: boolean
+  state: NetProbeState
+  fail_streak: number
+  confirm_rounds: number
+  intl_ok: boolean
+  auto_heal: boolean
+  targets: NetProbeResult[]
+  checked_at: number
+  last_action_at: number
+  last_action_note: string
+  daily_eip_count: number
+  daily_eip_cap: number
+  upgrade_needed: boolean
+}
+
+export type NetProbeConfig = {
+  enabled: boolean
+  targets: NetProbeTarget[]
+  intl_target: string
+  timeout: number
+  confirm_rounds: number
+  action: NetProbeAction
+  cooldown_min: number
+  daily_eip_cap: number
+  keep_old_eip: boolean
+}
+
+export type NetProbeItem = NetProbeServerSummary & {
+  server_id: number
+  label: string
+  instance_id: string
+  region_id: string
+  site: SiteType
+  instance_status: string
+  public_ip: string
+  probe_enabled: boolean
+  probe_state: string
+  managed?: Managed | null
+}
+
+export type NetProbeSnapshot = {
+  now_ts: number
+  config: NetProbeConfig
+  defaults: {
+    targets: NetProbeTarget[]
+    intl_target: string
+  }
+  items: NetProbeItem[]
+}
+
+export type CostMemberAdvice = {
+  server_id: number
+  label: string
+  site: SiteType
+  currency: string
+  stop_mode: 'StopCharging' | 'Stop'
+  open_hourly: number | null
+  open_hourly_p90: number | null
+  idle_hourly: number | null
+  idle_hourly_p90: number | null
+  avg_daily_hours: number | null
+  current_projected_month: number | null
+  days_observed: number
+  price_days_used: number
+  open_days_used: number
+  idle_days_used: number
+  /** 建议每台每天上班时长（上限 24h，已向下取到 0.1h；null = 无法计算） */
+  recommended_hours: number | null
+  /** 本月剩余可开机小时 = min(每日最长, 今日剩余) + 每日最长 × 之后整日天数 */
+  recommended_month_hours: number | null
+  /** 本月已出账单（含今日账本已出部分） */
+  month_to_date: number | null
+  /** 预估整月费用 = 本月已出 + 剩余时段按建议时长估算 */
+  estimated_monthly: number | null
+  source: string
+  reason: string
+  /** 生效目标上限：实例目标优先，其次账号全局目标；都没有 = null */
+  target_line: number | null
+  target_source: 'instance' | 'global' | 'waiver' | 'none'
+}
+
+export type CostAccountAdvice = {
+  key: string
+  site: SiteType
+  currency: string
+  target_line: number | null
+  /** 国际站整月 < $0.50 免单线；国内站 null */
+  waiver_threshold: number | null
+  /** 预算口径：global 账号目标上限 / waiver 国际站免单线 / instance 全按实例目标 / none 未设上限（可全天开机） */
+  limit_source: 'global' | 'waiver' | 'instance' | 'none'
+  /** 组内成员全部使用各自的实例目标上限（账号预算池不参与） */
+  instance_targets_only: boolean
+  /** true 可行 / false 地板已超线 / null 缺数据或无目标线 */
+  feasible: boolean | null
+  reason: string
+  /** 本月已出账单（含今日账本已出部分） */
+  month_to_date: number | null
+  /** 到月底剩余保底（从今日账本截至时刻起算：固定项 + 组外实例 + 普通停机计算费，不开机也收） */
+  base_monthly: number | null
+  /** 剩余可用于开机的预算 = 目标线 − 本月已出 − 到月底保底 */
+  budget_monthly: number | null
+  /** 今日账本截至时刻（小时） */
+  ledger_cutoff_hours: number
+  /** 今日剩余小时（账本截至时刻 → 24:00） */
+  remaining_today_hours: number
+  /** 今天之后到月底的整日天数 */
+  future_days: number
+  days_observed: number
+  price_days: number
+  members: CostMemberAdvice[]
+}
+
+export type CostRecommendation = {
+  month_days: number
+  today: string
+  target_line: number | null
+  price_days: number
+  accounts: CostAccountAdvice[]
+  members: CostMemberAdvice[]
+}
+

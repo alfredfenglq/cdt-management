@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, dns, eip, messages, notify, repo, settings
+from . import aliyun, balance, billing, cost, ddns, dns, eip, messages, notify, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-management.scheduler")
@@ -176,6 +176,12 @@ def _loop() -> None:
             billing.refresh_due()
         except Exception:  # noqa: BLE001
             log.exception("费用快照刷新异常")
+
+        # 费用分析：日账单是 T+1 慢数据，每天到「全局参数设置」的时刻（默认 06:00）自动重新分析一次
+        try:
+            cost.refresh_due()
+        except Exception:  # noqa: BLE001
+            log.exception("费用分析刷新异常")
 
         now = time.time()
         if now - last_prune > 3600:
@@ -348,6 +354,9 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 stopped_mode=info.stopped_mode,
                 public_ip=info.public_ip,
                 region_id=info.region_id,
+                cpu_cores=info.cpu,
+                memory_mb=info.memory_mb,
+                disk_gb=info.disk_gb,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -408,7 +417,7 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                             ip=info.public_ip,
                             verify=True,
                         )
-                        if config.get("ddns_enabled") == "1"
+                        if config.get("ddns_enabled", "1") == "1"
                         else dns.no_sync_report(config)
                     )
                     ddns_status = ddns_report.status
@@ -457,7 +466,7 @@ def _confirm_pending_events(now_ts: float | None = None) -> None:
                 # 手动是用户点的动作，DDNS 这一段无论绑没绑、开没开都要写出来，
                 # 否则概览只剩「运行中」，和手动换班的完整流程对不上。
                 ddns_report = None
-                if config.get("ddns_enabled") != "1":
+                if config.get("ddns_enabled", "1") != "1":
                     # DDNS 关着的时候一步都别走：sync_record 会返回「⏸ 未启用」，
                     # 那句会被当成这条解析的结果写进进度，还会把 dns_records.last_status
                     # 覆盖掉 —— 原本「✅ 已同步」的记录变成「待同步」黄点，界面开始报假异常。
@@ -544,6 +553,8 @@ def _status_reached(info, pending: str) -> bool:
 def _maybe_daily_report() -> None:
     global _last_report_day
     config = repo.get_settings()
+    if config.get("notify_enabled", "1") != "1":
+        return
     if config.get("daily_report_enabled") != "1":
         return
     if repo.get_setting("initialized") != "1":

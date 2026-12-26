@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  BellRing,
+  Blocks,
   ChevronDown,
   Eye,
   EyeOff,
@@ -11,6 +13,7 @@ import {
   LogOut,
   Moon,
   MoreHorizontal,
+  Radio,
   RefreshCw,
   Repeat,
   Scale,
@@ -18,6 +21,7 @@ import {
   Server as ServerIcon,
   Settings as SettingsIcon,
   Sun,
+  Wallet,
   Zap,
 } from 'lucide-react'
 import { APIError, SLOW_TIMEOUT_MS, api, del, post } from './api'
@@ -46,17 +50,21 @@ import GroupDialog from './components/GroupDialog'
 import SettingsView from './components/SettingsView'
 import ConfirmDialog from './components/ConfirmDialog'
 import DNSView from './components/DNSView'
+import CostView from './components/CostView'
+import NetProbeView from './components/NetProbeView'
 import CommandPalette from './components/CommandPalette'
 import NodeDetailModal from './components/NodeDetailModal'
 import { Badge, Modal, OwnerIcon } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
+import { dnsProviderLabel } from './dnsProviders'
 import { syncClock } from './time'
 import { applyTheme, resolveTheme, watchSystemTheme } from './theme'
 import { PrivacyProvider } from './privacy'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
-type View = 'dashboard' | 'servers' | 'automation' | 'dns' | 'settings'
+type View = 'dashboard' | 'servers' | 'automation' | 'modules' | 'settings'
 type AutoTab = 'keepalive' | 'shift' | 'balance'
+type ModuleTab = 'ddns' | 'notify' | 'cost' | 'netprobe'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
 
 type ConfirmRequest = {
@@ -74,8 +82,8 @@ const REFRESH_MS = 10_000
 const NAV_MAIN: { key: Exclude<View, 'settings'>; label: string; hint: string; icon: typeof Gauge }[] = [
   { key: 'dashboard', label: '总览', hint: '运行状态与事件', icon: Gauge },
   { key: 'servers', label: '实例', hint: '全部实例与流量', icon: ServerIcon },
-  { key: 'dns', label: '解析', hint: 'DNS 解析记录与绑定', icon: Globe2 },
-  { key: 'automation', label: '自动化', hint: '单机保活 / 联合换班 / 流量均衡', icon: Zap },
+  { key: 'automation', label: '托管', hint: '单机保活 / 联合换班 / 流量均衡', icon: Zap },
+  { key: 'modules', label: '模块', hint: 'DDNS / 事件报告 / 费用分析 / 反向探针', icon: Blocks },
 ]
 
 function ownerMap(overview: Overview): Map<number, Managed> {
@@ -113,19 +121,11 @@ function ownerMap(overview: Overview): Map<number, Managed> {
   return owners
 }
 
-function navCount(key: Exclude<View, 'settings'>, overview: Overview): number {
-  if (key === 'servers') return overview.servers.length
-  if (key === 'dns') return overview.dns?.records.length ?? 0
-  if (key === 'automation') {
-    return overview.keepalives.length + overview.groups.length + (overview.balances?.length ?? 0)
-  }
-  return 0
-}
-
 export default function App() {
   const [phase, setPhase] = useState<Phase>('loading')
   const [view, setView] = useState<View>('dashboard')
   const [autoTab, setAutoTab] = useState<AutoTab>('keepalive')
+  const [moduleTab, setModuleTab] = useState<ModuleTab>('ddns')
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [meta, setMeta] = useState<InitStatus>({
     initialized: false,
@@ -147,11 +147,11 @@ export default function App() {
   })
   const [detailServerId, setDetailServerId] = useState<number | null>(null)
   const [cmdOpen, setCmdOpen] = useState(false)
-  const [autoMenuOpen, setAutoMenuOpen] = useState(false)
-  const [mobileAutoOpen, setMobileAutoOpen] = useState(false)
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
   const mobileToolsRef = useRef<HTMLDivElement | null>(null)
-  const autoMenuTimer = useRef<number | null>(null)
+  const [navMenu, setNavMenu] = useState<'automation' | 'modules' | null>(null)
+  const navMenuTimer = useRef<number | null>(null)
+  const [mobileMenu, setMobileMenu] = useState<'automation' | 'modules' | null>(null)
   const [busyBalance, setBusyBalance] = useState<number | null>(null)
   const [balanceDialog, setBalanceDialog] = useState<{ open: boolean; group: BalanceGroup | null }>({
     open: false,
@@ -227,7 +227,12 @@ export default function App() {
   }, [overview])
 
   useEffect(() => {
-    const mode = phase === 'ready' ? settings?.theme : 'light'
+    if (phase !== 'ready') {
+      const domDark = document.documentElement.dataset.theme === 'dark'
+      setResolvedDark(domDark)
+      return
+    }
+    const mode = settings?.theme ?? 'system'
     const resolved = resolveTheme(mode)
     applyTheme(mode)
     setResolvedDark(resolved === 'dark')
@@ -281,12 +286,6 @@ export default function App() {
       document.removeEventListener('keydown', onKey)
     }
   }, [mobileToolsOpen])
-
-  useEffect(() => {
-    return () => {
-      if (autoMenuTimer.current) window.clearTimeout(autoMenuTimer.current)
-    }
-  }, [])
 
   useEffect(() => {
     void (async () => {
@@ -673,9 +672,9 @@ export default function App() {
     }
   }
 
-  async function addDnsRecord(name: string): Promise<boolean> {
+  async function addDnsRecord(name: string, provider?: string): Promise<boolean> {
     try {
-      await post('/api/v1/dns/records', { record: name })
+      await post('/api/v1/dns/records', provider ? { record: name, provider } : { record: name })
       await loadAll()
       toast(`已添加 ${name}`, 'success')
       return true
@@ -685,17 +684,62 @@ export default function App() {
     }
   }
 
+  async function setDnsProvider(record: string, provider: string): Promise<boolean> {
+    try {
+      await post(`/api/v1/dns/records/${encodeURIComponent(record)}/provider`, { provider })
+      await loadAll()
+      toast(`已将 ${record} 切换到 ${dnsProviderLabel(provider)}`, 'success')
+      return true
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '切换服务商失败', 'error')
+      return false
+    }
+  }
+
+  async function toggleDdns(enabled: boolean) {
+    try {
+      await post('/api/v1/settings', { ddns: { enabled } })
+      await loadAll()
+      toast(enabled ? '已开启 DDNS 自动同步' : '已关闭 DDNS 自动同步', 'success')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '保存失败', 'error')
+    }
+  }
+
+  async function saveDnsProvider(
+    provider: string,
+    fields: Record<string, unknown>,
+  ): Promise<boolean> {
+    try {
+      await post('/api/v1/settings', { ddns: { providers: { [provider]: fields } } })
+      await loadAll()
+      toast(`${dnsProviderLabel(provider)} 配置已保存`, 'success')
+      return true
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '保存失败', 'error')
+      return false
+    }
+  }
+
+  async function testDnsProvider(provider: string, fields: Record<string, unknown>) {
+    return post<{ ok: boolean; status?: string; detail?: string }>(
+      `/api/v1/dns/providers/${provider}/test`,
+      { fields },
+      SLOW_TIMEOUT_MS,
+    )
+  }
+
   function removeDnsRecord(record: string) {
     setConfirmBox({
-      title: '删除记录名',
+      title: '删除记录',
       message: `确定删除「${record}」？`,
-      hint: '只从本机列表里移除，Cloudflare 上的 DNS 记录不会被删；如果它绑了机器，绑定会一并解除。',
-      confirmText: '删除记录名',
+      hint: '会同时删除 DNS 服务商上的云端 A 记录（不可恢复），并从列表移除；绑定的实例/组会一并解除关联。',
+      confirmText: '删除记录',
       failText: '删除失败',
       run: async () => {
         await del(`/api/v1/dns/records/${encodeURIComponent(record)}`)
         await loadAll()
-        toast('记录名已删除', 'success')
+        toast('记录已删除', 'success')
       },
     })
   }
@@ -714,7 +758,8 @@ export default function App() {
   }
 
   function guardSettingsDirty(actionLabel: string, run: () => void) {
-    if (view !== 'settings' || !settingsDirty) {
+    const dirtyPage = view === 'settings' || (view === 'modules' && moduleTab === 'notify')
+    if (!dirtyPage || !settingsDirty) {
       run()
       return
     }
@@ -730,39 +775,53 @@ export default function App() {
     })
   }
 
-  function openAutoMenu() {
-    if (autoMenuTimer.current) {
-      window.clearTimeout(autoMenuTimer.current)
-      autoMenuTimer.current = null
+  function openNavMenu(key: 'automation' | 'modules') {
+    if (navMenuTimer.current) {
+      window.clearTimeout(navMenuTimer.current)
+      navMenuTimer.current = null
     }
-    setAutoMenuOpen(true)
+    setNavMenu(key)
   }
 
-  function closeAutoMenuSoon() {
-    if (autoMenuTimer.current) window.clearTimeout(autoMenuTimer.current)
-    autoMenuTimer.current = window.setTimeout(() => {
-      setAutoMenuOpen(false)
-      autoMenuTimer.current = null
+  function closeNavMenuSoon() {
+    if (navMenuTimer.current) window.clearTimeout(navMenuTimer.current)
+    navMenuTimer.current = window.setTimeout(() => {
+      setNavMenu(null)
+      navMenuTimer.current = null
     }, 120)
   }
 
-  function goTo(next: View, nextAutoTab?: AutoTab) {
-    setAutoMenuOpen(false)
-    setMobileAutoOpen(false)
+  function goTo(next: View, nextAutoTab?: AutoTab, nextModuleTab?: ModuleTab) {
+    if (navMenuTimer.current) {
+      window.clearTimeout(navMenuTimer.current)
+      navMenuTimer.current = null
+    }
+    setNavMenu(null)
+    setMobileMenu(null)
     setMobileToolsOpen(false)
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur()
     }
-    if (nextAutoTab) setAutoTab(nextAutoTab)
-    if (next === view) {
+    if (next === view && !nextAutoTab && !nextModuleTab) {
       window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
       return
     }
-    if (next === 'settings') {
-      setView(next)
-      return
+    const leavingDirtyPage =
+      (view === 'settings' && next !== 'settings') ||
+      (view === 'modules' &&
+        moduleTab === 'notify' &&
+        (next !== 'modules' || (nextModuleTab !== undefined && nextModuleTab !== 'notify')))
+    const apply = () => {
+      if (nextAutoTab) setAutoTab(nextAutoTab)
+      if (nextModuleTab) setModuleTab(nextModuleTab)
+      if (next !== view) setView(next)
+      else window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
     }
-    guardSettingsDirty('离开设置页', () => setView(next))
+    if (leavingDirtyPage) {
+      guardSettingsDirty(view === 'settings' ? '离开设置页' : '离开事件报告', apply)
+    } else {
+      apply()
+    }
   }
 
   async function doLogout() {
@@ -823,16 +882,90 @@ export default function App() {
   }
 
   const keepaliveIds = new Set(overview.keepalives.map((item) => item.server_id))
-  const groupedIds = new Set(
-    overview.groups.flatMap((group) => group.members.map((member) => member.server_id)),
-  )
+  const groupedIds = new Set([
+    ...overview.groups.flatMap((group) => group.members.map((member) => member.server_id)),
+    ...(overview.balances ?? []).flatMap((group) => group.members.map((member) => member.server_id)),
+  ])
   const owners = ownerMap(overview)
   const detailServer =
     detailServerId !== null ? overview.servers.find((s) => s.id === detailServerId) ?? null : null
 
-  function goFromDashboard(target: 'servers' | 'keepalive' | 'shift' | 'balance') {
+  const autoItems: {
+    key: AutoTab
+    label: string
+    tone: 'keepalive' | 'shift' | 'balance'
+    icon: typeof HeartPulse
+    count: number
+  }[] = [
+    {
+      key: 'keepalive',
+      label: '单机保活',
+      tone: 'keepalive',
+      icon: HeartPulse,
+      count: overview.keepalives.length,
+    },
+    {
+      key: 'shift',
+      label: '联合换班',
+      tone: 'shift',
+      icon: Repeat,
+      count: overview.groups.length,
+    },
+    {
+      key: 'balance',
+      label: '流量均衡',
+      tone: 'balance',
+      icon: Scale,
+      count: overview.balances?.length ?? 0,
+    },
+  ]
+
+  const moduleItems: {
+    key: ModuleTab
+    label: string
+    tone: 'ddns' | 'notify' | 'cost' | 'netprobe'
+    icon: typeof Globe2
+    count: number
+  }[] = [
+    {
+      key: 'ddns',
+      label: 'DDNS',
+      tone: 'ddns',
+      icon: Globe2,
+      count: 0,
+    },
+    {
+      key: 'notify',
+      label: '事件报告',
+      tone: 'notify',
+      icon: BellRing,
+      count: 0,
+    },
+    {
+      key: 'cost',
+      label: '费用分析',
+      tone: 'cost',
+      icon: Wallet,
+      count: 0,
+    },
+    {
+      key: 'netprobe',
+      label: '反向探针',
+      tone: 'netprobe',
+      icon: Radio,
+      count: 0,
+    },
+  ]
+
+  function goFromDashboard(
+    target: 'servers' | 'keepalive' | 'shift' | 'balance' | 'dns' | 'notify' | 'cost',
+  ) {
     if (target === 'servers') {
       goTo('servers')
+    } else if (target === 'dns') {
+      goTo('modules', undefined, 'ddns')
+    } else if (target === 'notify' || target === 'cost') {
+      goTo('modules', undefined, target)
     } else {
       goTo('automation', target)
     }
@@ -861,73 +994,50 @@ export default function App() {
           <nav className="ab-nav" aria-label="主视图">
             {NAV_MAIN.map((item) => {
               const Icon = item.icon
-              const count = navCount(item.key, overview)
-              if (item.key === 'automation') {
-                const autoItems: {
-                  key: AutoTab
-                  label: string
-                  tone: 'keepalive' | 'shift' | 'balance'
-                  icon: typeof HeartPulse
-                  count: number
-                }[] = [
-                  {
-                    key: 'keepalive',
-                    label: '单机保活',
-                    tone: 'keepalive',
-                    icon: HeartPulse,
-                    count: overview.keepalives.length,
-                  },
-                  {
-                    key: 'shift',
-                    label: '联合换班',
-                    tone: 'shift',
-                    icon: Repeat,
-                    count: overview.groups.length,
-                  },
-                  {
-                    key: 'balance',
-                    label: '流量均衡',
-                    tone: 'balance',
-                    icon: Scale,
-                    count: overview.balances?.length ?? 0,
-                  },
-                ]
+              if (item.key === 'automation' || item.key === 'modules') {
+                const menuKey: 'automation' | 'modules' = item.key
+                const subs = (
+                  menuKey === 'automation' ? autoItems : moduleItems
+                ) as { key: string; label: string; tone: string; icon: typeof Gauge; count: number }[]
+                const open = navMenu === menuKey
+                const currentSub = menuKey === 'automation' ? autoTab : moduleTab
                 return (
                   <div
                     key={item.key}
-                    className={`ab-nav-dropdown${autoMenuOpen ? ' is-open' : ''}`}
-                    onMouseEnter={openAutoMenu}
-                    onMouseLeave={closeAutoMenuSoon}
+                    className={`ab-nav-dropdown${open ? ' is-open' : ''}`}
+                    onMouseEnter={() => openNavMenu(menuKey)}
+                    onMouseLeave={closeNavMenuSoon}
                   >
                     <div
-                      role="button"
-                      tabIndex={0}
                       className={`ab-nav-item ab-nav-trigger${view === item.key ? ' on' : ''}`}
                       title={item.hint}
-                      aria-haspopup="menu"
-                      aria-expanded={autoMenuOpen}
                       aria-current={view === item.key ? 'page' : undefined}
                     >
                       <Icon size={14} className={`ab-nav-icon nav-${item.key}`} />
                       <span>{item.label}</span>
-                      {count > 0 && <span className="ab-nav-count">{count}</span>}
                       <ChevronDown size={12} className="ab-nav-caret" />
                     </div>
-                    <div className="ab-auto-menu" role="menu" aria-label="自动化子模块">
-                      {autoItems.map((sub) => {
+                    <div className="ab-auto-menu" role="menu" aria-label={`${item.label}子菜单`}>
+                      {subs.map((sub) => {
                         const SubIcon = sub.icon
-                        const active = view === 'automation' && autoTab === sub.key
+                        const active = view === menuKey && currentSub === sub.key
                         return (
                           <button
                             key={sub.key}
                             type="button"
                             role="menuitem"
                             className={`ab-auto-option tone-${sub.tone}${active ? ' on' : ''}`}
-                            onClick={() => goTo('automation', sub.key)}
+                            onClick={() => {
+                              if (menuKey === 'automation') {
+                                goTo('automation', sub.key as AutoTab)
+                              } else {
+                                goTo('modules', undefined, sub.key as ModuleTab)
+                              }
+                            }}
                           >
                             <SubIcon size={14} className="ab-auto-icon" />
                             <span className="ab-auto-label">{sub.label}</span>
-                            <span className="ab-auto-count">{sub.count}</span>
+                            {sub.count > 0 && <span className="ab-auto-count">{sub.count}</span>}
                           </button>
                         )
                       })}
@@ -946,7 +1056,6 @@ export default function App() {
                 >
                   <Icon size={14} className={`ab-nav-icon nav-${item.key}`} />
                   <span>{item.label}</span>
-                  {count > 0 && <span className="ab-nav-count">{count}</span>}
                 </button>
               )
             })}
@@ -1002,7 +1111,7 @@ export default function App() {
             <div className="ab-mobile-more-wrap" ref={mobileToolsRef}>
               <button
                 type="button"
-                className={`ab-icon-btn ab-mobile-more-btn${mobileToolsOpen || privacyMode ? ' on' : ''}`}
+                className="ab-icon-btn ab-mobile-more-btn"
                 title="更多工具"
                 aria-haspopup="menu"
                 aria-expanded={mobileToolsOpen}
@@ -1183,9 +1292,18 @@ export default function App() {
           </>
         )}
 
-        {view === 'dns' && (
+        {view === 'modules' && moduleTab === 'cost' && (
+          <CostView onChanged={() => void loadAll()} />
+        )}
+
+        {view === 'modules' && moduleTab === 'netprobe' && (
+          <NetProbeView onChanged={() => void loadAll()} />
+        )}
+
+        {view === 'modules' && moduleTab === 'ddns' && (
           <DNSView
             dns={overview.dns}
+            providers={settings?.ddns.providers}
             servers={overview.servers}
             keepalives={overview.keepalives}
             groups={overview.groups}
@@ -1199,7 +1317,19 @@ export default function App() {
             onAddRecord={addDnsRecord}
             onRemoveRecord={removeDnsRecord}
             onReorder={reorderDns}
-            onOpenSettings={() => goTo('settings')}
+            onSetProvider={setDnsProvider}
+            onToggleEnabled={toggleDdns}
+            onSaveProvider={saveDnsProvider}
+            onTestProvider={testDnsProvider}
+          />
+        )}
+
+        {view === 'modules' && moduleTab === 'notify' && settings && (
+          <SettingsView
+            settings={settings}
+            onSaved={refreshAfterSave}
+            onDirtyChange={setSettingsDirty}
+            standaloneTab="notify"
           />
         )}
 
@@ -1224,8 +1354,7 @@ export default function App() {
         <div className="ab-foot-meta">
           <span className="tabular">
             同步间隔 {settings.reconcile_interval}s
-            {Number(settings.reconcile_offset) > 0 ? `（第 ${settings.reconcile_offset}s）` : ''} ·{' '}
-            {overview.timezone}
+            {Number(settings.reconcile_offset) > 0 ? `（第 ${settings.reconcile_offset}s）` : ''}
           </span>
           <span className="mono ab-foot-ver">
             <Zap size={11} />
@@ -1235,51 +1364,56 @@ export default function App() {
       </footer>
 
       {/* 手机端悬浮毛玻璃胶囊底栏 */}
-      {mobileAutoOpen && (
-        <div className="ab-mobile-auto-backdrop" onClick={() => setMobileAutoOpen(false)}>
+      {mobileMenu && (
+        <div className="ab-mobile-auto-backdrop" onClick={() => setMobileMenu(null)}>
           <div className="ab-mobile-auto-menu" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className={`ab-auto-option tone-keepalive${view === 'automation' && autoTab === 'keepalive' ? ' on' : ''}`}
-              onClick={() => goTo('automation', 'keepalive')}
-            >
-              <HeartPulse size={15} className="ab-auto-icon" />
-              <span className="ab-auto-label">单机保活</span>
-              <span className="ab-auto-count">{overview.keepalives.length}</span>
-            </button>
-            <button
-              type="button"
-              className={`ab-auto-option tone-shift${view === 'automation' && autoTab === 'shift' ? ' on' : ''}`}
-              onClick={() => goTo('automation', 'shift')}
-            >
-              <Repeat size={15} className="ab-auto-icon" />
-              <span className="ab-auto-label">联合换班</span>
-              <span className="ab-auto-count">{overview.groups.length}</span>
-            </button>
-            <button
-              type="button"
-              className={`ab-auto-option tone-balance${view === 'automation' && autoTab === 'balance' ? ' on' : ''}`}
-              onClick={() => goTo('automation', 'balance')}
-            >
-              <Scale size={15} className="ab-auto-icon" />
-              <span className="ab-auto-label">流量均衡</span>
-              <span className="ab-auto-count">{overview.balances?.length ?? 0}</span>
-            </button>
+            {(
+              (mobileMenu === 'automation' ? autoItems : moduleItems) as {
+                key: string
+                label: string
+                tone: string
+                icon: typeof Gauge
+                count: number
+              }[]
+            ).map((sub) => {
+              const SubIcon = sub.icon
+              const menuKey = mobileMenu
+              const currentSub = menuKey === 'automation' ? autoTab : moduleTab
+              const active = view === menuKey && currentSub === sub.key
+              return (
+                <button
+                  key={sub.key}
+                  type="button"
+                  className={`ab-auto-option tone-${sub.tone}${active ? ' on' : ''}`}
+                  onClick={() => {
+                    if (menuKey === 'automation') {
+                      goTo('automation', sub.key as AutoTab)
+                    } else {
+                      goTo('modules', undefined, sub.key as ModuleTab)
+                    }
+                  }}
+                >
+                  <SubIcon size={15} className="ab-auto-icon" />
+                  <span className="ab-auto-label">{sub.label}</span>
+                  {sub.count > 0 && <span className="ab-auto-count">{sub.count}</span>}
+                </button>
+              )
+            })}
           </div>
         </div>
       )}
       <nav className="ab-tabbar" aria-label="移动端主导航">
         {NAV_MAIN.map((item) => {
           const Icon = item.icon
-          const count = navCount(item.key, overview)
           return (
             <button
               key={item.key}
               type="button"
               className={`ab-tab-item${view === item.key ? ' on' : ''}`}
               onClick={() => {
-                if (item.key === 'automation') {
-                  setMobileAutoOpen((v) => !v)
+                if (item.key === 'automation' || item.key === 'modules') {
+                  const menuKey: 'automation' | 'modules' = item.key
+                  setMobileMenu((v) => (v === menuKey ? null : menuKey))
                 } else {
                   goTo(item.key)
                 }
@@ -1287,7 +1421,6 @@ export default function App() {
             >
               <Icon size={18} className={`ab-nav-icon nav-${item.key}`} />
               <span>{item.label}</span>
-              {count > 0 && <span className="ab-tab-badge">{count}</span>}
             </button>
           )
         })}
@@ -1355,6 +1488,10 @@ export default function App() {
           monthDays={overview.month_days}
           onClose={() => setGroupDialog({ open: false, group: null })}
           onKeepaliveCleared={() => void loadAll()}
+          onOpenCost={() => {
+            setGroupDialog({ open: false, group: null })
+            goTo('modules', undefined, 'cost')
+          }}
           onSaved={(message) => {
             setGroupDialog({ open: false, group: null })
             void refreshAfterSave(message)
@@ -1381,7 +1518,7 @@ export default function App() {
           onClose={() => setKeepalivePicker(false)}
           footer={
             <>
-              <span className="foot-note">已加入单机保活或换班组的机器不可重复选择</span>
+              <span className="foot-note">已加入单机保活、换班组或均衡组的机器不可重复选择</span>
               <span className="spacer" />
               <button className="btn" onClick={() => setKeepalivePicker(false)}>
                 关闭
@@ -1390,7 +1527,7 @@ export default function App() {
           }
         >
           {overview.servers.length === 0 ? (
-            <div className="hint">还没有实例，先去「实例」页添加</div>
+            <div className="hint">还没有实例，先去「实例管理」页添加</div>
           ) : (
             <div className="server-pick-list">
               {overview.servers.map((server) => {
@@ -1435,6 +1572,10 @@ export default function App() {
           server={keepaliveDialog.server}
           item={keepaliveDialog.item}
           onClose={() => setKeepaliveDialog(null)}
+          onOpenCost={() => {
+            setKeepaliveDialog(null)
+            goTo('modules', undefined, 'cost')
+          }}
           onSaved={(message) => {
             setKeepaliveDialog(null)
             void loadAll()

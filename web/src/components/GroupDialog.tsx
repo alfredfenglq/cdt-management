@@ -1,13 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
-import { Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert, Wallet } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
 import { minutesOf } from '../keepalive'
-import type { Server, ShiftGroup } from '../types'
-import { Modal, Segmented, Switch, hoursText } from './ui'
+import type {
+  CostAccountAdvice,
+  CostMemberAdvice,
+  CostRecommendation,
+  Server,
+  ShiftGroup,
+} from '../types'
+import { Modal, Segmented, Switch, hoursText, money } from './ui'
 import ServerPicker from './ServerPicker'
 import TimeField from './TimeField'
 
 type Cycle = 'day' | 'month'
+
+function clockText(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return '--:--'
+  const total = Math.round(Math.max(0, Math.min(24, hours)) * 60)
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
 
 type Row = {
   /** 行身份，只在前端用（不提交）：server_id 当 key 时空行全是 0，会撞成同一个 key */
@@ -182,6 +197,8 @@ type Props = {
   onSaved: (message: string) => void
   /** 在选择器里取消了某台机器的单机保活后，让父级刷新一次归属 */
   onKeepaliveCleared?: () => void
+  /** 跳到「模块 → 费用分析」调整目标上限 */
+  onOpenCost?: () => void
 }
 
 export default function GroupDialog({
@@ -191,6 +208,7 @@ export default function GroupDialog({
   onClose,
   onSaved,
   onKeepaliveCleared,
+  onOpenCost,
 }: Props) {
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '联合换班')
@@ -240,6 +258,50 @@ export default function GroupDialog({
         .filter((row) => row.enabled && row.server_id)
         .reduce((sum, row) => sum + (row.hours || 0), 0) * 100,
     ) / 100
+
+  // 费用建议：和「模块 → 费用分析」共用同一份后端目标上限与账单缓存（不现拉账单），
+  // 选好实例后 300ms 防抖请求一次；在弹窗里改目标上限后会 bump costTick 重新取建议
+  const [costAdvice, setCostAdvice] = useState<CostRecommendation | null>(null)
+  const [costLoading, setCostLoading] = useState(false)
+  const [costError, setCostError] = useState('')
+  const pickedKey = rows
+    .map((row) => row.server_id)
+    .filter((id) => id > 0)
+    .join(',')
+  useEffect(() => {
+    const ids = pickedKey
+      .split(',')
+      .map((value) => Number(value))
+      .filter((value) => Number.isFinite(value) && value > 0)
+    if (ids.length === 0) {
+      setCostAdvice(null)
+      setCostError('')
+      setCostLoading(false)
+      return
+    }
+    let cancelled = false
+    setCostLoading(true)
+    const timer = window.setTimeout(() => {
+      post<CostRecommendation>('/api/v1/cost/recommend', { server_ids: ids })
+        .then((result) => {
+          if (cancelled) return
+          setCostAdvice(result)
+          setCostError('')
+        })
+        .catch((err) => {
+          if (cancelled) return
+          setCostAdvice(null)
+          setCostError(err instanceof Error ? err.message : '费用建议读取失败')
+        })
+        .finally(() => {
+          if (!cancelled) setCostLoading(false)
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [pickedKey])
 
   // 月模式每行的实际日期段：直接取用户填的起止日（停用行不占日子）
   const spans = monthSpans(rows, monthDays)
@@ -707,6 +769,407 @@ export default function GroupDialog({
 
   const preview = cycle === 'month' ? monthPreview() : dayPreview()
 
+  // 组级运行窗口每日小时数（一月一轮）：00:00–00:00 = 全天 24h
+  const windowHours = (() => {
+    const start = hhmmMinutes(windowStart || '00:00')
+    let end = hhmmMinutes(windowEnd || '00:00')
+    const s = start < 0 || start >= 1440 ? 0 : start
+    if (end < 0) end = 0
+    if (s === 0 && end === 0) return 24
+    if (end === 0) end = 1440
+    const span = end >= s ? end - s : 1440 - s + end
+    return Math.max(0, span / 60)
+  })()
+
+  // 费用建议 / 结论：一个实例一行。填排班表前给「建议」（上限内每天最多可开多久），
+  // 填完这一行（一天一轮有起止时刻，一月一轮有起止日 + 运行窗口）后改成「结论」，
+  // 按当前排班估算整月费用并和上限比对。数据与「费用分析」共用同一份画像与目标上限。
+  type RowVerdict = {
+    phase: 'advice' | 'result'
+    tone: 'ok' | 'over' | 'muted' | 'plain'
+    main: ReactNode
+    sub: string
+    tag: string | null
+    tagTone: 'ok' | 'bad' | 'muted' | 'plain'
+  }
+  const adviceByServer = new Map<number, { member: CostMemberAdvice; acct: CostAccountAdvice }>()
+  costAdvice?.accounts.forEach((acct) => {
+    acct.members.forEach((member) => adviceByServer.set(member.server_id, { member, acct }))
+  })
+
+  function hoursNum(value: number): string {
+    const rounded = Math.round(value * 10) / 10
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+  }
+
+  function limitText(member: CostMemberAdvice, acct: CostAccountAdvice): string {
+    if (member.target_line === null) return '未设月费用上限'
+    const name =
+      member.target_source === 'instance'
+        ? '实例目标上限'
+        : member.target_source === 'waiver'
+          ? '免单线'
+          : '月目标上限'
+    return `${name} ${money(member.target_line, acct.currency)}`
+  }
+
+  /** 一月一轮运行窗口在一天里的分钟区间（跨午夜拆两段；00:00–00:00 = 全天） */
+  function windowRanges(): Array<[number, number]> {
+    const start = hhmmMinutes(windowStart || '00:00')
+    let end = hhmmMinutes(windowEnd || '00:00')
+    const s = start < 0 || start >= 1440 ? 0 : start
+    if (end < 0) end = 0
+    if (s === 0 && end === 0) return [[0, 1440]]
+    if (end === 0) end = 1440
+    if (end >= s) return [[s, end]]
+    return [
+      [s, 1440],
+      [0, end],
+    ]
+  }
+
+  /** 当天班次在一天里的分钟区间（跨午夜拆两段；结束 00:00 / 与起点相同按到午夜） */
+  function slotRanges(start: string, end: string): Array<[number, number]> {
+    const s = hhmmMinutes(start)
+    const e = hhmmMinutes(end)
+    if (s < 0 || e < 0) return []
+    let endMin = e
+    if (endMin <= s) endMin += 1440
+    if (endMin <= 1440) return [[s, endMin]]
+    return [
+      [s, 1440],
+      [0, endMin - 1440],
+    ]
+  }
+
+  type Plan =
+    | { kind: 'day'; hours: number; openHours: number; label: string }
+    | {
+        kind: 'month'
+        days: number
+        dutyDays: number
+        openHours: number
+        spanStart: number
+        spanEnd: number
+      }
+
+  /** 这一行的排班是否已经填完（能给出结论），返回折算后的计划；没填完返回 null */
+  function resolvePlan(row: Row, index: number, acct: CostAccountAdvice): Plan | null {
+    const todayDayOfMonth = costAdvice
+      ? Number(costAdvice.today.slice(8, 10)) || new Date().getDate()
+      : new Date().getDate()
+    const lastDay = costAdvice?.month_days ?? monthDays
+    const cutoffMin = acct.ledger_cutoff_hours * 60
+    if (cycle === 'day') {
+      if (!row.start_time || !row.end_time || row.hours <= 0) return null
+      // 今日剩余开机小时按班次实际时间区间（减账本截至时刻）算，和费用分析同口径；
+      // 不能直接 min(时长, 今日剩余) —— 06:00–18:00 在 16:00 账本截至后只剩 2 小时，
+      // 之前会误按 8 小时算，预测值偏高。
+      const ranges = slotRanges(row.start_time, row.end_time)
+      let openHours = 0
+      for (let day = todayDayOfMonth; day <= lastDay; day += 1) {
+        if (day === todayDayOfMonth) {
+          let minutes = 0
+          for (const [lo, hi] of ranges) {
+            const from = Math.max(lo, cutoffMin)
+            if (hi > from) minutes += hi - from
+          }
+          openHours += minutes / 60
+        } else {
+          openHours += row.hours
+        }
+      }
+      return {
+        kind: 'day',
+        hours: row.hours,
+        openHours,
+        label: `${row.start_time}–${endDisplay(row.start_time, row.end_time)}`,
+      }
+    }
+    const span = spans[index]
+    if (!span || !span.filled || span.span <= 0 || windowHours <= 0) return null
+    const ranges = windowRanges()
+    let dutyDays = 0
+    let openHours = 0
+    // 只算今天起到月底的剩余排班：本月已出账的部分已经在 month_to_date 里，
+    // 不能再拿整月天数去和「剩余月份还能开多少小时」比（否则 24 号以后必然误报超限）
+    for (let day = todayDayOfMonth; day <= lastDay; day += 1) {
+      if (day < span.startDay || day > span.endDay) continue
+      dutyDays += 1
+      if (day === todayDayOfMonth) {
+        let minutes = 0
+        for (const [lo, hi] of ranges) {
+          const from = Math.max(lo, cutoffMin)
+          if (hi > from) minutes += hi - from
+        }
+        openHours += minutes / 60
+      } else {
+        openHours += windowHours
+      }
+    }
+    return {
+      kind: 'month',
+      days: span.span,
+      dutyDays,
+      openHours,
+      spanStart: span.startDay,
+      spanEnd: span.endDay,
+    }
+  }
+
+  /** 按当前排班估算整月费用：和费用分析 recommend 的 estimated_monthly 同一公式 */
+  function estimateForPlan(
+    member: CostMemberAdvice,
+    acct: CostAccountAdvice,
+    plan: Plan,
+  ): number | null {
+    if (member.open_hourly === null || member.month_to_date === null) return null
+    const totalRem = acct.remaining_today_hours + 24 * acct.future_days
+    const openRem = plan.openHours
+    const idleRem = Math.max(0, totalRem - openRem)
+    return (
+      member.month_to_date +
+      openRem * member.open_hourly +
+      idleRem * (member.idle_hourly ?? 0)
+    )
+  }
+
+  function buildVerdict(row: Row, index: number): RowVerdict | null {
+    if (!costAdvice || !row.server_id) return null
+    const entry = adviceByServer.get(row.server_id)
+    if (!entry) return null
+    const { member, acct } = entry
+    const cur = acct.currency
+    const mtd = member.month_to_date
+    const rec = member.recommended_hours
+    const limit = limitText(member, acct)
+    const waiver = member.target_source === 'waiver'
+    const mtdText = mtd !== null ? `本月已出 ${money(mtd, cur)}` : ''
+    const waiveNote = (est: number | null) =>
+      waiver && member.target_line !== null && est !== null
+        ? est < member.target_line
+          ? ` · 免单线 ${money(member.target_line, cur)}（实付 ${money(0, cur)}）`
+          : ` · 免单线 ${money(member.target_line, cur)}`
+        : ''
+
+    if (!row.enabled) {
+      return {
+        phase: 'advice',
+        tone: 'muted',
+        main: '已停用，本月不参与排班',
+        sub: '',
+        tag: '已停用',
+        tagTone: 'muted',
+      }
+    }
+    if (rec === null) {
+      const parts: string[] = []
+      if (member.current_projected_month !== null) {
+        parts.push(`当前托管整月预测 ${money(member.current_projected_month, cur)}/月`)
+      }
+      if (member.target_line !== null) parts.push(limit)
+      return {
+        phase: 'advice',
+        tone: 'muted',
+        main: member.reason || '暂不可算',
+        sub: parts.join(' · '),
+        tag: '暂不可算',
+        tagTone: 'muted',
+      }
+    }
+
+    const plan = resolvePlan(row, index, acct)
+    if (!plan) {
+      const est = member.estimated_monthly
+      const parts: string[] = []
+      if (mtdText) parts.push(mtdText)
+      if (est !== null) parts.push(`按上限整月约 ${money(est, cur)}/月`)
+      const sub = parts.length ? `（${parts.join(' · ')}${waiveNote(est)}）` : ''
+      const hasLine = member.target_line !== null
+      if (rec === 0) {
+        return {
+          phase: 'advice',
+          tone: 'over',
+          main: '上限内开不了机',
+          sub: member.reason || sub,
+          tag: hasLine ? '超出目标' : null,
+          tagTone: hasLine ? 'bad' : 'plain',
+        }
+      }
+      if (cycle === 'month' && windowHours > rec + 0.05) {
+        return {
+          phase: 'advice',
+          tone: 'over',
+          main: (
+            <>
+              当前运行窗口每天 {hoursNum(windowHours)} 小时，超过上限（最多{' '}
+              {hoursNum(rec)} 小时/天）
+            </>
+          ),
+          sub: `建议把运行窗口缩到 ${hoursNum(rec)} 小时以内 · ${sub}`,
+          tag: hasLine ? '超出目标' : null,
+          tagTone: hasLine ? 'bad' : 'plain',
+        }
+      }
+      if (rec >= 24 && windowHours >= 24) {
+        return {
+          phase: 'advice',
+          tone: 'plain',
+          main:
+            member.target_source === 'none'
+              ? '未设上限，可全天 24 小时开机'
+              : `在${limit} 内，可全天 24 小时开机`,
+          sub,
+          tag: hasLine ? '目标内' : null,
+          tagTone: hasLine ? 'ok' : 'plain',
+        }
+      }
+      if (cycle === 'month' && windowHours > 0) {
+        return {
+          phase: 'advice',
+          tone: 'plain',
+          main: (
+            <>
+              当前运行窗口每天 {hoursNum(windowHours)} 小时，在上限内（最多{' '}
+              {hoursNum(rec)} 小时/天）
+            </>
+          ),
+          sub,
+          tag: hasLine ? '目标内' : null,
+          tagTone: hasLine ? 'ok' : 'plain',
+        }
+      }
+      return {
+        phase: 'advice',
+        tone: 'plain',
+        main: (
+          <>
+            在{limit} 内，每天最多可开 {hoursNum(rec)} 小时
+          </>
+        ),
+        sub,
+        tag: hasLine ? '目标内' : null,
+        tagTone: hasLine ? 'ok' : 'plain',
+      }
+    }
+
+    const est = estimateForPlan(member, acct, plan)
+    const parts: string[] = []
+    if (mtdText) parts.push(mtdText)
+    if (est !== null) parts.push(`按此排班整月约 ${money(est, cur)}/月`)
+    const sub = parts.length ? `（${parts.join(' · ')}${waiveNote(est)}）` : ''
+    const hasLine = member.target_line !== null
+    if (plan.kind === 'day') {
+      const over = plan.hours > rec + 0.05
+      const main = over ? (
+        rec <= 0 ? (
+          <>
+            已排每天 {hoursNum(plan.hours)} 小时（{plan.label}），上限内开不了机
+          </>
+        ) : (
+          <>
+            已排每天 {hoursNum(plan.hours)} 小时（{plan.label}），超出上限（最多{' '}
+            {hoursNum(rec)} 小时/天）
+          </>
+        )
+      ) : hasLine ? (
+        <>
+          已排每天 {hoursNum(plan.hours)} 小时（{plan.label}），未超{limit}（每天最多{' '}
+          {hoursNum(rec)} 小时）
+        </>
+      ) : (
+        <>
+          已排每天 {hoursNum(plan.hours)} 小时（{plan.label}），未设月费用上限
+        </>
+      )
+      return {
+        phase: 'result',
+        tone: over ? 'over' : 'ok',
+        main,
+        sub,
+        tag: hasLine ? (over ? '超出目标' : '目标内') : null,
+        tagTone: hasLine ? (over ? 'bad' : 'ok') : 'plain',
+      }
+    }
+    // 一月一轮默认按整月排班展示（兼容自定义某几号到某几号）；结论按整月估算费用与上限比对
+    const monthDaysTotal = costAdvice?.month_days ?? monthDays
+    const allowed =
+      member.recommended_month_hours ?? rec * monthDaysTotal
+    const isInstanceTarget = member.target_source === 'instance'
+    const over = isInstanceTarget
+      ? est !== null && member.target_line !== null
+        ? est > member.target_line + 0.0005
+        : plan.openHours > allowed + 0.5
+      : member.target_line !== null
+        ? acct.feasible === false ||
+          plan.openHours > allowed + 0.5 ||
+          (est !== null && est > member.target_line + 0.0005)
+        : false
+    const fullMonth = plan.spanStart <= 1 && plan.spanEnd >= monthDaysTotal
+    const spanLabel = fullMonth
+      ? `整月（1–${monthDaysTotal} 日）`
+      : `${plan.spanStart}–${plan.spanEnd} 日（${plan.days} 天）`
+    const main = (
+      <>
+        已排 {spanLabel}，运行窗口每天 {hoursNum(windowHours)} 小时
+        {hasLine ? (over ? `，超出${limit}` : `，未超${limit}`) : '，未设月费用上限'}
+      </>
+    )
+    return {
+      phase: 'result',
+      tone: over ? 'over' : 'ok',
+      main,
+      sub,
+      tag: hasLine ? (over ? '超出目标' : '目标内') : null,
+      tagTone: hasLine ? (over ? 'bad' : 'ok') : 'plain',
+    }
+  }
+
+  const verdicts = new Map<string, RowVerdict>()
+  rows.forEach((row, index) => {
+    if (!row.server_id || !costAdvice) return
+    const verdict = buildVerdict(row, index)
+    if (verdict) verdicts.set(row.uid, verdict)
+  })
+
+  // 按表单行顺序拼出渲染列表；账号级预算摘要直接并进每张实例卡片底部，不再单独占一行
+  type AdviceEntry = {
+    kind: 'row'
+    row: Row
+    index: number
+    member: CostMemberAdvice
+    acct: CostAccountAdvice
+    verdict: RowVerdict
+  }
+  const adviceEntries: AdviceEntry[] = []
+  if (costAdvice) {
+    rows.forEach((row, index) => {
+      if (!row.server_id) return
+      const entry = adviceByServer.get(row.server_id)
+      const verdict = verdicts.get(row.uid)
+      if (!entry || !verdict) return
+      const { member, acct } = entry
+      adviceEntries.push({ kind: 'row', row, index, member, acct, verdict })
+    })
+  }
+
+  const overLabels = rows
+    .filter(
+      (row) => row.enabled && row.server_id && verdicts.get(row.uid)?.tone === 'over',
+    )
+    .map((row) => labelOf(row.server_id))
+  const costOverText = overLabels.length
+    ? `费用建议：${overLabels.join('、')} 超出目标上限`
+    : ''
+  const footerWarning = preview.error ? preview.text : costOverText
+  const footerColor = preview.error
+    ? 'var(--red)'
+    : costOverText
+      ? 'var(--amber)'
+      : 'var(--muted)'
+  const firstCutoff =
+    costAdvice?.accounts.find((acct) => acct.month_to_date !== null)?.ledger_cutoff_hours ?? null
+
   return (
     <Modal
       title={editing ? '编辑换班组' : '新建换班组'}
@@ -715,8 +1178,8 @@ export default function GroupDialog({
       wide
       footer={
         <>
-          <span style={{ fontSize: 12, color: preview.error ? 'var(--red)' : 'var(--muted)' }}>
-            {preview.text}
+          <span style={{ fontSize: 12, color: footerColor }}>
+            {footerWarning || preview.text}
           </span>
           <span className="spacer" />
           <button className="btn" onClick={onClose}>
@@ -947,6 +1410,87 @@ export default function GroupDialog({
         <div className="hint">
           只列出还没被其他组占用的记录；一条域名只归一个组。要先在 DNS 页登记，这里才选得到。
         </div>
+      </div>
+
+      <div className="cost-advice">
+        <div className="cost-advice-head">
+          <Wallet size={13} />
+          <strong>费用与免单建议</strong>
+          {costLoading && <span className="cost-advice-sub">读取费用画像…</span>}
+          {onOpenCost && (
+            <button type="button" className="cost-advice-link" onClick={onOpenCost}>
+              去费用分析
+            </button>
+          )}
+        </div>
+        <div className="cost-advice-note">
+          按费用分析模块最新数据分析
+          {firstCutoff !== null
+            ? firstCutoff > 0
+              ? ` · 今日账本截至 ${clockText(firstCutoff)}`
+              : ' · 今日账单未出，按全天推算'
+            : ''}
+          ，一行一个实例：填排班表前给建议，填完自动给出结论。
+        </div>
+        {costError ? (
+          <div className="cost-advice-empty is-error">{costError}</div>
+        ) : !costAdvice || costAdvice.accounts.length === 0 ? (
+          <div className="cost-advice-empty">给上方成员选好实例后，这里会按账号算出：在上限内每台每天最多能开多久、照此设置整月约花多少。</div>
+        ) : (
+          <div className="cost-advice-accounts">
+            {adviceEntries.map((entry) => {
+              const { row, member, acct, verdict } = entry
+              const phaseClass =
+                verdict.phase === 'result'
+                  ? verdict.tone === 'over'
+                    ? ' is-warn'
+                    : ' is-done'
+                  : ' is-plan'
+              const toneClass =
+                verdict.tone === 'over' ? ' is-over' : verdict.tone === 'muted' ? ' is-muted' : ''
+              const tagClass =
+                verdict.tagTone === 'ok'
+                  ? ' is-ok'
+                  : verdict.tagTone === 'bad'
+                    ? ' is-bad'
+                    : verdict.tagTone === 'muted'
+                      ? ' is-muted'
+                      : ''
+              return (
+                <div className="cost-advice-row" key={row.uid}>
+                  <div className="cost-advice-row-head">
+                    <span className="cost-advice-name" title={member.label}>
+                      {labelOf(row.server_id)}
+                    </span>
+                    {member.stop_mode === 'Stop' && <span className="cost-tag">普通停机</span>}
+                    <span
+                      className="cost-advice-limit"
+                      title={`${member.site === 'international' ? '国际站' : '中国站'} · ${acct.currency} · ${limitText(member, acct)}`}
+                    >
+                      {member.site === 'international' ? '国际站' : '中国站'} · {acct.currency} ·{' '}
+                      {member.target_line === null
+                        ? '目标上限未设置'
+                        : `目标上限 ${money(member.target_line, acct.currency)}`}
+                    </span>
+                    <div className="cost-advice-side">
+                      {verdict.tag && <span className={`cost-tag${tagClass}`}>{verdict.tag}</span>}
+                    </div>
+                  </div>
+                  <div className={`cost-advice-say${toneClass}`}>
+                    <div className="cost-advice-rec">
+                      <span className={`cost-advice-phase${phaseClass}`}>
+                        {verdict.phase === 'advice' ? '建议' : '结论'}
+                      </span>
+                      {verdict.main}
+                    </div>
+                    {verdict.sub && <span className="cost-advice-detail">{verdict.sub}</span>}
+                  </div>
+                  {acct.reason && <div className="cost-advice-warn">{acct.reason}</div>}
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       <div>
